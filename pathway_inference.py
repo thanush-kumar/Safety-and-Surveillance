@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
-"""Draw a pathway polygon and detect tracked people outside it.
+"""Detect people outside a drawn pathway polygon.
 
-Track IDs are session identifiers, not verified employee identities. A missing
-person detection is not evidence that the pathway is clear.
+Employee-style IDs are session labels, not verified employee identities.
 """
 import argparse
 import csv
@@ -14,6 +13,10 @@ import cv2
 import numpy as np
 from ultralytics import YOLO
 from face_blur import FaceBlurrer
+
+
+def employee_id(track_id):
+    return f'EMP-{track_id:03d}'
 
 
 def draw_roi(video, destination):
@@ -73,7 +76,7 @@ def run(args):
     frame_no = 0
     with (args.alerts_dir / 'pathway_events.csv').open('w', newline='') as f:
         log = csv.writer(f)
-        log.writerow(['elapsed_seconds', 'camera_time_simulated', 'track_id', 'event'])
+        log.writerow(['elapsed_seconds', 'camera_time_simulated', 'employee_id_session', 'event'])
         try:
             while True:
                 ok, frame = cap.read()
@@ -103,22 +106,24 @@ def run(args):
                     color = (0,0,255) if outside else (0,220,0)
                     cv2.rectangle(frame, (x1,y1), (x2,y2), color, 2)
                     cv2.circle(frame, foot, 4, color, -1)
-                    cv2.putText(frame, f'Track {tid}', (x1,max(20,y1-6)), cv2.FONT_HERSHEY_SIMPLEX,.5,color,1,cv2.LINE_AA)
+                    cv2.putText(frame, employee_id(tid), (x1,max(20,y1-6)), cv2.FONT_HERSHEY_SIMPLEX,.5,color,1,cv2.LINE_AA)
                 for tid in sorted(outside_ids - previous):
-                    log.writerow([f'{t:.2f}',camera_time,tid,'outside_pathway'])
+                    log.writerow([f'{t:.2f}',camera_time,employee_id(tid),'outside_pathway'])
                     f.flush()
                 previous = outside_ids
                 if outside_ids:
                     cv2.rectangle(frame,(0,0),(w-1,52),(0,0,200),-1)
                     cv2.putText(frame,'ALERT: WALKING OUTSIDE PATHWAY',(18,36),cv2.FONT_HERSHEY_SIMPLEX,.75,(255,255,255),2,cv2.LINE_AA)
-                panel = frame[58:min(h,214),10:min(w,450)]
+                panel = frame[58:min(h,250),10:min(w,450)]
                 if panel.size:
                     overlay = np.full_like(panel,18)
                     cv2.addWeighted(overlay,.78,panel,.22,0,panel)
+                    inside_count = sum(not outside for _, _, _, outside in detections)
                     lines = ['UC3: PATHWAY MONITORING', f'Camera time: {camera_time}',
-                             'Track IDs: '+(', '.join(map(str,sorted(outside_ids))) if outside_ids else 'None'),
-                             'Status: '+('OUTSIDE PATHWAY' if outside_ids else 'NO OUTSIDE DETECTION'),
-                             f'People tracked: {len(detections)}']
+                             'Employee ID: '+(', '.join(employee_id(tid) for tid in sorted(outside_ids)) if outside_ids else 'None'),
+                             f'Occupancy: {len(detections)}   On pathway: {inside_count}',
+                             f'Outside pathway: {len(outside_ids)}',
+                             'Status: '+('VIOLATION DETECTED' if outside_ids else 'NO OUTSIDE DETECTION')]
                     for i,line in enumerate(lines):
                         cv2.putText(panel,line,(10,24+i*28),cv2.FONT_HERSHEY_SIMPLEX,.5,(255,255,255),1,cv2.LINE_AA)
                 writer.write(frame)

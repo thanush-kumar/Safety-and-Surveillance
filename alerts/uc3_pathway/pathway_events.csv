@@ -1,4 +1,1 @@
-elapsed_seconds,camera_time_simulated,track_id,event
-13.12,09:00:13,1,outside_pathway
-13.33,09:00:13,1,outside_pathway
-13.83,09:00:13,1,outside_pathway
+elapsed_seconds,camera_time_simulated,employee_id_session,event
