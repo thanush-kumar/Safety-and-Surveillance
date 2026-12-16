@@ -1,0 +1,3 @@
+timestamp_seconds,employee_id,status,confidence,event
+0.00,EMP-001,CLEAR,N/A (scenario),NO VIOLATION
+7.00,EMP-001,IN USE,N/A (scenario),UNAUTHORIZED PHONE USAGE

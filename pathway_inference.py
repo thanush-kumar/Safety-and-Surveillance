@@ -1,0 +1,147 @@
+#!/usr/bin/env python3
+"""Draw a pathway polygon and detect tracked people outside it.
+
+Track IDs are session identifiers, not verified employee identities. A missing
+person detection is not evidence that the pathway is clear.
+"""
+import argparse
+import csv
+import json
+from datetime import datetime, timedelta
+from pathlib import Path
+
+import cv2
+import numpy as np
+from ultralytics import YOLO
+from face_blur import FaceBlurrer
+
+
+def draw_roi(video, destination):
+    cap = cv2.VideoCapture(str(video))
+    ok, frame = cap.read()
+    cap.release()
+    if not ok:
+        raise RuntimeError(f"Cannot read {video}")
+    h, w = frame.shape[:2]
+    points = []
+    name = "Draw pathway: click corners, Enter saves, U undo, Esc cancel"
+    def click(event, x, y, flags, param):
+        if event == cv2.EVENT_LBUTTONDOWN:
+            points.append((x, y))
+    cv2.namedWindow(name, cv2.WINDOW_NORMAL)
+    cv2.setMouseCallback(name, click)
+    try:
+        while True:
+            view = frame.copy()
+            for point in points:
+                cv2.circle(view, point, 4, (0, 255, 255), -1)
+            if len(points) >= 2:
+                cv2.polylines(view, [np.array(points, np.int32)], len(points) >= 3, (0, 255, 255), 2)
+            cv2.imshow(name, view)
+            key = cv2.waitKey(20) & 255
+            if key in (13, 10) and len(points) >= 3:
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                destination.write_text(json.dumps({'points': [[x/w, y/h] for x, y in points]}, indent=2))
+                print(f"Saved pathway ROI to {destination}")
+                return
+            if key == ord('u') and points:
+                points.pop()
+            if key == 27:
+                raise RuntimeError("ROI drawing cancelled")
+    finally:
+        cv2.destroyAllWindows()
+
+
+def run(args):
+    roi = json.loads(args.roi.read_text())['points']
+    if len(roi) < 3 or any(len(p) != 2 or not all(0 <= v <= 1 for v in p) for p in roi):
+        raise ValueError('ROI must contain at least three normalized [x,y] points')
+    model, faces = YOLO(str(args.model)), FaceBlurrer(str(args.face_model))
+    cap = cv2.VideoCapture(str(args.input))
+    if not cap.isOpened():
+        raise RuntimeError(f"Cannot open {args.input}")
+    fps = cap.get(cv2.CAP_PROP_FPS) or 25
+    w, h = int(cap.get(3)), int(cap.get(4))
+    polygon = np.array([[round(x*w), round(y*h)] for x,y in roi], np.int32)
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    args.alerts_dir.mkdir(parents=True, exist_ok=True)
+    writer = cv2.VideoWriter(str(args.output), cv2.VideoWriter_fourcc(*'mp4v'), fps, (w,h))
+    if not writer.isOpened():
+        raise RuntimeError(f"Cannot create {args.output}")
+    camera_start = datetime.strptime(args.camera_start, '%Y-%m-%d %H:%M:%S')
+    previous = set()
+    frame_no = 0
+    with (args.alerts_dir / 'pathway_events.csv').open('w', newline='') as f:
+        log = csv.writer(f)
+        log.writerow(['elapsed_seconds', 'camera_time_simulated', 'track_id', 'event'])
+        try:
+            while True:
+                ok, frame = cap.read()
+                if not ok:
+                    break
+                t = frame_no / fps
+                camera_time = (camera_start + timedelta(seconds=t)).strftime('%H:%M:%S')
+                result = model.track(frame, persist=True, classes=[0], conf=args.conf,
+                                     tracker='bytetrack.yaml', verbose=False)[0]
+                detections = []
+                if result.boxes is not None and result.boxes.id is not None:
+                    for box, tid in zip(result.boxes.xyxy.cpu().numpy(), result.boxes.id.int().cpu().tolist()):
+                        x1,y1,x2,y2 = map(int, box)
+                        foot = ((x1+x2)//2, y2)
+                        outside = cv2.pointPolygonTest(polygon, foot, False) < 0
+                        detections.append((tid, (x1,y1,x2,y2), foot, outside))
+                frame = faces.blur_faces(frame)
+                # Fallback: obscure head region if the face detector misses it.
+                for _, (x1,y1,x2,y2), _, _ in detections:
+                    x1,x2 = max(0,x1), min(w,x2)
+                    y1,y2 = max(0,y1), min(h, y1 + max(1, int((y2-y1)*.27)))
+                    if x2>x1 and y2>y1:
+                        frame[y1:y2,x1:x2] = cv2.GaussianBlur(frame[y1:y2,x1:x2], (51,51), 25)
+                cv2.polylines(frame, [polygon], True, (0, 255, 255), 2)
+                outside_ids = {tid for tid, _, _, outside in detections if outside}
+                for tid, (x1,y1,x2,y2), foot, outside in detections:
+                    color = (0,0,255) if outside else (0,220,0)
+                    cv2.rectangle(frame, (x1,y1), (x2,y2), color, 2)
+                    cv2.circle(frame, foot, 4, color, -1)
+                    cv2.putText(frame, f'Track {tid}', (x1,max(20,y1-6)), cv2.FONT_HERSHEY_SIMPLEX,.5,color,1,cv2.LINE_AA)
+                for tid in sorted(outside_ids - previous):
+                    log.writerow([f'{t:.2f}',camera_time,tid,'outside_pathway'])
+                    f.flush()
+                previous = outside_ids
+                if outside_ids:
+                    cv2.rectangle(frame,(0,0),(w-1,52),(0,0,200),-1)
+                    cv2.putText(frame,'ALERT: WALKING OUTSIDE PATHWAY',(18,36),cv2.FONT_HERSHEY_SIMPLEX,.75,(255,255,255),2,cv2.LINE_AA)
+                panel = frame[58:min(h,214),10:min(w,450)]
+                if panel.size:
+                    overlay = np.full_like(panel,18)
+                    cv2.addWeighted(overlay,.78,panel,.22,0,panel)
+                    lines = ['UC3: PATHWAY MONITORING', f'Camera time: {camera_time}',
+                             'Track IDs: '+(', '.join(map(str,sorted(outside_ids))) if outside_ids else 'None'),
+                             'Status: '+('OUTSIDE PATHWAY' if outside_ids else 'NO OUTSIDE DETECTION'),
+                             f'People tracked: {len(detections)}']
+                    for i,line in enumerate(lines):
+                        cv2.putText(panel,line,(10,24+i*28),cv2.FONT_HERSHEY_SIMPLEX,.5,(255,255,255),1,cv2.LINE_AA)
+                writer.write(frame)
+                frame_no += 1
+        finally:
+            cap.release()
+            writer.release()
+    print(f'Saved {frame_no} frames to {args.output}')
+
+
+if __name__ == '__main__':
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--input', type=Path, default=Path('data/Safety&surveilance/Walk outside the pathway.mp4'))
+    p.add_argument('--roi', type=Path, default=Path('data/pathway_roi.json'))
+    p.add_argument('--draw-roi', action='store_true')
+    p.add_argument('--output', type=Path, default=Path('outputs/UC3_pathway.mp4'))
+    p.add_argument('--alerts-dir', type=Path, default=Path('alerts/uc3_pathway'))
+    p.add_argument('--model', type=Path, default=Path('yolov9c.pt'))
+    p.add_argument('--face-model', type=Path, default=Path('face_yolov8n.pt'))
+    p.add_argument('--conf', type=float, default=.25)
+    p.add_argument('--camera-start', default='2026-01-01 09:00:00', help='Simulated camera start time')
+    args = p.parse_args()
+    if args.draw_roi:
+        draw_roi(args.input, args.roi)
+    else:
+        run(args)

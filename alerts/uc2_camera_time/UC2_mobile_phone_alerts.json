@@ -1,0 +1,12 @@
+[
+  {
+    "use_case": "UC2",
+    "event": "unauthorized_mobile_phone_usage",
+    "employee_id": "EMP-001",
+    "start_seconds": 7.0,
+    "tracking": "active_until_video_end",
+    "status": "IN USE",
+    "confidence": "N/A (scenario)",
+    "output_video": "outputs/UC2_camera_time.mp4"
+  }
+]
