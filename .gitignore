@@ -2,3 +2,5 @@
 .env*
 # But keep the template
 !.env.example   
+.env.local
+env
