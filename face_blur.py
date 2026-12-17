@@ -10,7 +10,7 @@ import numpy as np
 from ultralytics import YOLO
 
 class FaceBlurrer:
-    def __init__(self, model_path: str = "face_yolov8n.pt", conf_threshold: float = 0.35, blur_kernel_size: int = 51):
+    def __init__(self, model_path: str = "face_yolov8n.pt", conf_threshold: float = 0.35, blur_kernel_size: int = 51, device: str | None = None):
         """Initialize YOLO face detector for face blurring."""
         if not os.path.isabs(model_path):
             model_path = os.path.join(os.path.dirname(__file__), model_path)
@@ -18,6 +18,7 @@ class FaceBlurrer:
             raise FileNotFoundError(f"Face model not found at {model_path}")
         self.model = YOLO(model_path)
         self.conf_threshold = conf_threshold
+        self.device = device
         # Kernel size must be odd
         self.blur_kernel_size = blur_kernel_size if blur_kernel_size % 2 == 1 else blur_kernel_size + 1
 
@@ -27,7 +28,7 @@ class FaceBlurrer:
         Returns:
             List of (x1, y1, x2, y2, confidence)
         """
-        results = self.model(frame, verbose=False, conf=self.conf_threshold)
+        results = self.model(frame, verbose=False, conf=self.conf_threshold, device=self.device)
         faces = []
         if not results or not len(results[0].boxes):
             return faces

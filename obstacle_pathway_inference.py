@@ -14,9 +14,20 @@ import json
 
 import cv2
 import numpy as np
+import torch
 from ultralytics import YOLO
 from face_blur import FaceBlurrer
 from pathway_inference import draw_roi
+
+
+def select_device(requested):
+    if requested == 'auto':
+        return '0' if torch.cuda.is_available() else 'cpu'
+    if requested != 'cpu':
+        index = int(requested)
+        if not torch.cuda.is_available() or index >= torch.cuda.device_count():
+            raise ValueError(f'NVIDIA GPU {index} is unavailable to PyTorch; use --device cpu or install CUDA-enabled PyTorch.')
+    return requested
 
 
 def draw_obstacle(video, destination, seconds):
@@ -69,7 +80,9 @@ def main(args):
     poly = np.array([[round(x * w), round(y * h)] for x, y in pts], np.int32)
     mask = np.zeros((h, w), np.uint8)
     cv2.fillPoly(mask, [poly], 255)
-    model, face = YOLO(str(args.model)), FaceBlurrer(str(args.face_model))
+    device = select_device(args.device)
+    print(f'Inference device: {"CPU" if device == "cpu" else "NVIDIA GPU " + device}', flush=True)
+    model, face = YOLO(str(args.model)), FaceBlurrer(str(args.face_model), device=device)
     background = cv2.createBackgroundSubtractorMOG2(history=500, varThreshold=40, detectShadows=False)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.alerts_dir.mkdir(parents=True, exist_ok=True)
@@ -97,7 +110,7 @@ def main(args):
                 fg = background.apply(frame, learningRate=-1 if t < args.warmup else 0)
                 if frame_no % args.stride == 0:
                     result = model.track(frame, persist=True, tracker='bytetrack.yaml',
-                                         classes=[0], conf=args.conf, verbose=False)[0]
+                                         classes=[0], conf=args.conf, device=device, verbose=False)[0]
                     last_people = [tuple(map(int, box.xyxy[0].tolist())) for box in result.boxes]
                     last_employee_ids = (result.boxes.id.int().cpu().tolist()
                                          if result.boxes.id is not None else [None] * len(last_people))
@@ -221,4 +234,6 @@ if __name__ == '__main__':
     p.add_argument('--max-gap', type=float, default=1.0)
     p.add_argument('--stride', type=int, default=4)
     p.add_argument('--conf', type=float, default=.25)
+    p.add_argument('--device', default='auto', choices=['auto', 'cpu', '0', '1', '2', '3'],
+                   help='auto selects an available NVIDIA GPU, otherwise CPU; choose cpu or a GPU index explicitly')
     main(p.parse_args())
