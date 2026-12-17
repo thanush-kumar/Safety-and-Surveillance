@@ -158,11 +158,9 @@ def main(args):
                 if scenario_box_visible:
                     x, y, bw, bh = obstacle_box
                     x, y, bw, bh = round(x*w), round(y*h), round(bw*w), round(bh*h)
-                    # Visual pulse for the manually placed demonstration box.
-                    pad = 2 if int(t * 2) % 2 else 0
-                    color = (0, 0, 255) if int(t * 2) % 2 else (0, 90, 255)
-                    cv2.rectangle(frame, (max(0,x-pad),max(0,y-pad)),
-                                  (min(w-1,x+bw+pad),min(h-1,y+bh+pad)), color, 1, cv2.LINE_AA)
+                    color = (0, 0, 255)
+                    cv2.rectangle(frame, (max(0,x),max(0,y)),
+                                  (min(w-1,x+bw),min(h-1,y+bh)), color, 1, cv2.LINE_AA)
                     cv2.putText(frame, 'OBS-001 | OBSTACLE DETECTED', (x,max(20,y-6)),
                                 cv2.FONT_HERSHEY_SIMPLEX,.48,color,1,cv2.LINE_AA)
                 if scenario_active:
@@ -205,9 +203,9 @@ if __name__ == '__main__':
     p.add_argument('--obstacle-roi', type=Path, default=Path('data/obstacle_box_roi.json'))
     p.add_argument('--obstacle-frame-seconds', type=float, default=15.0)
     p.add_argument('--scenario', action='store_true', help='Use the drawn obstacle box and timed demonstration alert')
-    p.add_argument('--scenario-start', type=float, default=10.0)
-    p.add_argument('--scenario-box-start', type=float, default=4.0)
-    p.add_argument('--scenario-duration', type=float, default=15.0)
+    p.add_argument('--scenario-start', type=float, default=13.0)
+    p.add_argument('--scenario-box-start', type=float, default=3.0)
+    p.add_argument('--scenario-duration', type=float, default=10.0)
     p.add_argument('--output', type=Path, default=Path('outputs/UC5_pathway_obstacles.mp4'))
     p.add_argument('--alerts-dir', type=Path, default=Path('alerts/uc5_pathway_obstacles'))
     p.add_argument('--model', type=Path, default=Path('yolov9c.pt'))
