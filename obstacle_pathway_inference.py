@@ -39,6 +39,8 @@ def draw_obstacle(video, destination, seconds):
         raise RuntimeError(f'Cannot read video at {seconds:g} seconds')
     title = 'Draw obstacle box, then Enter to save or Esc to cancel'
     cv2.namedWindow(title, cv2.WINDOW_NORMAL)
+    cv2.resizeWindow(title, min(frame.shape[1], 1280), min(frame.shape[0], 720))
+    print('Drag a rectangle around the obstacle with the mouse; press Enter or Space to save, or Esc to cancel.', flush=True)
     try:
         x, y, bw, bh = cv2.selectROI(title, frame, showCrosshair=True, fromCenter=False)
     finally:
@@ -52,6 +54,11 @@ def draw_obstacle(video, destination, seconds):
 
 
 def main(args):
+    if args.draw_all_rois:
+        print('First draw the pathway polygon; then draw the obstacle box.', flush=True)
+        draw_roi(args.input, args.roi)
+        draw_obstacle(args.input, args.obstacle_roi, args.obstacle_frame_seconds)
+        return
     if args.draw_obstacle:
         draw_obstacle(args.input, args.obstacle_roi, args.obstacle_frame_seconds)
         return
@@ -65,6 +72,10 @@ def main(args):
         raise ValueError('ROI requires at least three normalized [x, y] points')
     if args.stride < 1 or args.hold_seconds <= 0 or args.warmup <= 0:
         raise ValueError('Stride, hold time and warmup must be positive')
+    if args.scenario:
+        print(f'Timed demonstration: obstacle box at {args.scenario_box_start:g}s, alert at {args.scenario_start:g}s (video time).', flush=True)
+    else:
+        print('Automatic obstacle detection enabled.', flush=True)
     if args.scenario and not args.obstacle_roi.is_file():
         raise SystemExit(f'Obstacle ROI not found: {args.obstacle_roi}. Run --draw-obstacle first.')
     obstacle_box = None
@@ -97,7 +108,7 @@ def main(args):
     log_path = args.alerts_dir / 'obstacle_events.csv'
     with log_path.open('w', newline='') as output:
         log = csv.writer(output)
-        log.writerow(['elapsed_seconds', 'camera_time_simulated', 'obstacle_id', 'event', 'stationary_seconds'])
+        log.writerow(['elapsed_seconds', 'camera_time_simulated', 'obstacle_id', 'event', 'stationary_seconds', 'camera_id'])
         try:
             while True:
                 ok, frame = cap.read()
@@ -146,7 +157,7 @@ def main(args):
                             tr = tracks[tid]
                             if not args.scenario and not tr['alerted'] and t-tr['since'] >= args.hold_seconds:
                                 tr['alerted'] = True
-                                log.writerow([f'{t:.2f}', clock, f'OBS-{tid:03d}', 'stationary_pathway_obstacle', f"{t-tr['since']:.2f}"])
+                                log.writerow([f'{t:.2f}', clock, f'OBS-{tid:03d}', 'stationary_pathway_obstacle', f"{t-tr['since']:.2f}", args.camera_id])
                                 output.flush()
                 frame = face.blur_faces(frame, last_faces)
                 for x1,y1,x2,y2 in last_people:
@@ -179,7 +190,7 @@ def main(args):
                                 cv2.FONT_HERSHEY_SIMPLEX,.48,color,1,cv2.LINE_AA)
                 if scenario_active:
                     if not scenario_logged:
-                        log.writerow([f'{t:.2f}', clock, 'OBS-001', 'scenario_obstacle_alert', ''])
+                        log.writerow([f'{t:.2f}', clock, 'OBS-001', 'scenario_obstacle_alert', '', args.camera_id])
                         output.flush()
                         scenario_logged = True
                 alert_active = bool(active) or scenario_active
@@ -187,16 +198,17 @@ def main(args):
                     cv2.rectangle(frame,(0,0),(w-1,52),(0,0,200),-1)
                     cv2.putText(frame,'ALERT: OBSTACLE ON THE PATHWAY DETECTED',(18,36),cv2.FONT_HERSHEY_SIMPLEX,.75,(255,255,255),2,cv2.LINE_AA)
                 panel_top = 58 if alert_active else 10
-                panel = frame[panel_top:min(h,panel_top+208), 10:min(w,345)]
+                panel = frame[panel_top:min(h,panel_top+208), 10:min(w,390 if args.scenario else 345)]
                 if panel.size:
                     cv2.addWeighted(np.full_like(panel,18),.78,panel,.22,0,panel)
-                    status = 'OBSTRUCTED' if alert_active else ('CALIBRATING' if t < args.warmup else 'MONITORING')
-                    lines = ['UC5: PATHWAY OBSTACLES', f'Camera time: {clock}',
+                    status = 'OBSTRUCTED' if alert_active else 'MONITORING'
+                    lines = ['UC5: PATHWAY OBSTACLES', f'Camera ID: {args.camera_id}  Time: {clock}',
                              f'Status: {status}', f'Occupancy: {len(last_people)}',
-                             f'Active obstacles: {1 if scenario_active else len(active)}',
-                             'Obstacle IDs: '+('OBS-001' if scenario_active else (', '.join(f'OBS-{tid:03d}' for tid,_ in active) or 'None'))]
+                             f'Active obstacles: {1 if scenario_box_visible else len(active)}',
+                             'Obstacle IDs: '+('OBS-001' if scenario_box_visible else (', '.join(f'OBS-{tid:03d}' for tid,_ in active) or 'None'))]
                     if args.scenario:
-                        lines.append(f'Alert after: {args.scenario_start-args.scenario_box_start:g} sec')
+                        duration = int(max(0, t - args.scenario_box_start)) if scenario_box_visible else 0
+                        lines.append(f'Alert duration: {max(0, args.scenario_start - args.scenario_box_start):g} sec    Obstacle duration: {duration} sec')
                     for i,line in enumerate(lines):
                         cv2.putText(panel,line,(10,24+i*27),cv2.FONT_HERSHEY_SIMPLEX,.5,(255,255,255),1,cv2.LINE_AA)
                 writer.write(frame)
@@ -213,10 +225,13 @@ if __name__ == '__main__':
     p.add_argument('--input', type=Path, default=Path('data/Safety&surveilance/Obstacles on Pathway.mp4'))
     p.add_argument('--roi', type=Path, default=Path('data/obstacle_pathway_roi.json'))
     p.add_argument('--draw-roi', action='store_true')
+    p.add_argument('--draw-all-rois', action='store_true', help='Draw the pathway polygon and obstacle box in sequence')
     p.add_argument('--draw-obstacle', action='store_true', help='Draw a box around the obstacle on a reference frame')
     p.add_argument('--obstacle-roi', type=Path, default=Path('data/obstacle_box_roi.json'))
     p.add_argument('--obstacle-frame-seconds', type=float, default=15.0)
-    p.add_argument('--scenario', action='store_true', help='Use the drawn obstacle box and timed demonstration alert')
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument('--scenario', action='store_true', help='Use the drawn obstacle box and timed demonstration alert')
+    mode.add_argument('--automatic', action='store_true', help='Use background-based automatic obstacle detection')
     p.add_argument('--scenario-start', type=float, default=13.0)
     p.add_argument('--scenario-box-start', type=float, default=3.0)
     p.add_argument('--scenario-duration', type=float, default=None,
@@ -225,6 +240,7 @@ if __name__ == '__main__':
     p.add_argument('--alerts-dir', type=Path, default=Path('alerts/uc5_pathway_obstacles'))
     p.add_argument('--model', type=Path, default=Path('yolov9c.pt'))
     p.add_argument('--face-model', type=Path, default=Path('face_yolov8n.pt'))
+    p.add_argument('--camera-id', default='CAM-01')
     p.add_argument('--camera-start', default='2026-01-01 09:00:00')
     p.add_argument('--warmup', type=float, default=2.0)
     p.add_argument('--hold-seconds', type=float, default=4.0)
@@ -236,4 +252,7 @@ if __name__ == '__main__':
     p.add_argument('--conf', type=float, default=.25)
     p.add_argument('--device', default='auto', choices=['auto', 'cpu', '0', '1', '2', '3'],
                    help='auto selects an available NVIDIA GPU, otherwise CPU; choose cpu or a GPU index explicitly')
-    main(p.parse_args())
+    args = p.parse_args()
+    if not args.automatic and args.obstacle_roi.is_file():
+        args.scenario = True
+    main(args)

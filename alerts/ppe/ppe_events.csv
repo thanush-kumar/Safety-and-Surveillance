@@ -1,0 +1,33 @@
+camera_id,video_seconds,event,status
+CAM-01,0.00,NO VEST,started
+CAM-01,6.25,NO HELMET,started
+CAM-01,7.93,NO HELMET,cleared
+CAM-01,8.18,NO HELMET,started
+CAM-01,8.42,NO HELMET,cleared
+CAM-01,8.66,NO HELMET,started
+CAM-01,9.86,NO VEST,cleared
+CAM-01,12.74,NO HELMET,cleared
+CAM-01,12.98,NO HELMET,started
+CAM-01,14.19,NO GLOVES,started
+CAM-01,15.15,NO GLOVES,cleared
+CAM-01,15.39,NO GLOVES,started
+CAM-01,16.11,NO GLOVES,cleared
+CAM-01,16.35,NO GLOVES,started
+CAM-01,17.55,NO VEST,started
+CAM-01,17.55,NO GLOVES,cleared
+CAM-01,17.55,NO HELMET,cleared
+CAM-01,17.79,NO GLOVES,started
+CAM-01,17.79,NO VEST,cleared
+CAM-01,18.03,NO GLOVES,cleared
+CAM-01,18.27,NO VEST,started
+CAM-01,18.76,NO GLOVES,started
+CAM-01,18.76,NO VEST,cleared
+CAM-01,23.56,NO GLOVES,cleared
+CAM-01,23.80,NO GLOVES,started
+CAM-01,23.80,NO VEST,started
+CAM-01,24.05,NO GLOVES,cleared
+CAM-01,32.70,NO HELMET,started
+CAM-01,35.35,NO HELMET,cleared
+CAM-01,35.59,NO HELMET,started
+CAM-01,35.83,NO VEST,cleared
+CAM-01,40.04,NO HELMET,video ended while active

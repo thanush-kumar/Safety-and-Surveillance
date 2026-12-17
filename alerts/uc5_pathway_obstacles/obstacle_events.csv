@@ -1,2 +1,2 @@
-elapsed_seconds,camera_time_simulated,obstacle_id,event,stationary_seconds
-13.00,09:00:13,OBS-001,scenario_obstacle_alert,
+elapsed_seconds,camera_time_simulated,obstacle_id,event,stationary_seconds,camera_id
+13.00,09:00:13,OBS-001,scenario_obstacle_alert,,CAM-08

@@ -12,9 +12,31 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 import cv2
+import torch
 import numpy as np
 from ultralytics import YOLO
 from face_blur import FaceBlurrer
+
+
+def remove_nested_person_boxes(boxes, ids, scores, overlap_threshold=0.7):
+    """Suppress a smaller person box largely contained by another person box."""
+    candidates = sorted(zip(boxes, ids, scores), key=lambda item: (item[0][2] - item[0][0]) * (item[0][3] - item[0][1]), reverse=True)
+    kept = []
+    for box, tid, score in candidates:
+        x1, y1, x2, y2 = box
+        area = max(0, x2 - x1) * max(0, y2 - y1)
+        if not area:
+            continue
+        duplicate = False
+        for other, _, _ in kept:
+            ox1, oy1, ox2, oy2 = other
+            intersection = max(0, min(x2, ox2) - max(x1, ox1)) * max(0, min(y2, oy2) - max(y1, oy1))
+            if intersection / area >= overlap_threshold:
+                duplicate = True
+                break
+        if not duplicate:
+            kept.append((box, tid, score))
+    return kept
 
 
 def draw_roi(video, destination, frame_number):
@@ -63,7 +85,10 @@ def run(args):
         raise ValueError('ROI requires at least three normalized [x, y] points')
     if args.min_duration < 0 or args.max_gap < 0:
         raise ValueError('min-duration and max-gap must be non-negative')
-    camera_start = datetime.strptime(args.camera_start, '%Y-%m-%d %H:%M:%S') if args.camera_start else None
+    try:
+        camera_start = datetime.strptime(args.camera_start, '%H:%M:%S')
+    except ValueError:
+        camera_start = datetime.strptime(args.camera_start, '%Y-%m-%d %H:%M:%S')
     cap = cv2.VideoCapture(str(args.input))
     if not cap.isOpened():
         raise RuntimeError(f'Cannot open video: {args.input}')
@@ -73,7 +98,16 @@ def run(args):
     polygon = np.array([[round(x * width), round(y * height)] for x, y in points], np.int32)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.alerts_dir.mkdir(parents=True, exist_ok=True)
-    model, blurrer = YOLO(str(args.model)), FaceBlurrer(str(args.face_model))
+    device = 'cpu'
+    if torch.cuda.is_available():
+        try:
+            torch.ones(1, device='cuda:0').add_(1)
+            torch.cuda.synchronize()
+            device = '0'
+        except (RuntimeError, AssertionError) as exc:
+            print(f'CUDA test failed ({exc}); using CPU.', flush=True)
+    print(f'Inference device: {"NVIDIA GPU 0" if device == "0" else "CPU"}', flush=True)
+    model, blurrer = YOLO(str(args.model)), FaceBlurrer(str(args.face_model), device=device)
     writer = cv2.VideoWriter(str(args.output), cv2.VideoWriter_fourcc(*'mp4v'), fps, (width, height))
     if not writer.isOpened():
         cap.release()
@@ -83,7 +117,7 @@ def run(args):
     count, alert_count, start = 0, 0, time.monotonic()
     with events.open('w', newline='') as file:
         log = csv.writer(file)
-        log.writerow(['elapsed_seconds', 'camera_time', 'employee_id_session', 'event', 'duration_seconds'])
+        log.writerow(['elapsed_seconds', 'camera_time_simulated', 'employee_id_session', 'event', 'duration_seconds', 'camera_id'])
         try:
             while True:
                 ok, original = cap.read()
@@ -91,11 +125,13 @@ def run(args):
                     break
                 t = count / fps
                 clock = (camera_start + timedelta(seconds=t)).strftime('%H:%M:%S') if camera_start else f'{int(t//3600):02}:{int(t//60)%60:02}:{int(t)%60:02}'
-                result = model.track(original, persist=True, tracker='bytetrack.yaml', classes=[0], conf=args.conf, verbose=False)[0]
+                result = model.track(original, persist=True, tracker='bytetrack.yaml', classes=[0], conf=args.conf, device=device, verbose=False)[0]
                 detections = []
                 if result.boxes is not None:
                     ids = result.boxes.id.int().cpu().tolist() if result.boxes.id is not None else [None] * len(result.boxes)
-                    for box, tid in zip(result.boxes.xyxy.cpu().numpy(), ids):
+                    boxes = result.boxes.xyxy.cpu().numpy()
+                    scores = result.boxes.conf.cpu().numpy()
+                    for box, tid, _ in remove_nested_person_boxes(boxes, ids, scores):
                         x1, y1, x2, y2 = map(int, box)
                         foot = ((x1+x2)//2, y2)
                         inside = cv2.pointPolygonTest(polygon, foot, False) >= 0
@@ -120,16 +156,24 @@ def run(args):
                         inside_ids.add(tid)
                         ep = episodes.setdefault(tid, {'start': t, 'last': t, 'alerted': False})
                         ep['last'] = t
+                        cv2.putText(frame, f'{int(t - ep["start"])} s', (x1, min(height - 5, y2 + 18)),
+                                    cv2.FONT_HERSHEY_SIMPLEX, .5, color, 1, cv2.LINE_AA)
                         if not ep['alerted'] and t-ep['start'] >= args.min_duration:
                             ep['alerted'] = True
                             alert_count += 1
-                            log.writerow([f'{t:.2f}', clock, label, 'restricted_area_entry', f"{t-ep['start']:.2f}"])
+                            log.writerow([f'{t:.2f}', clock, label, 'restricted_area_entry', f"{t-ep['start']:.2f}", args.camera_id])
                             file.flush()
                     elif inside:
                         unassigned_inside += 1
                 for tid in list(episodes):
                     if tid not in inside_ids and t-episodes[tid]['last'] > args.max_gap:
-                        del episodes[tid]
+                        ep = episodes.pop(tid)
+                        end_time = ep['last']
+                        end_clock = ((camera_start + timedelta(seconds=end_time)).strftime('%H:%M:%S')
+                                     if camera_start else f'{int(end_time//3600):02}:{int(end_time//60)%60:02}:{int(end_time)%60:02}')
+                        log.writerow([f'{end_time:.2f}', end_clock, f'EMP-{tid:03d}',
+                                      'restricted_area_exit', f'{end_time - ep["start"]:.2f}', args.camera_id])
+                        file.flush()
                 violating = sorted(tid for tid in inside_ids if episodes[tid]['alerted'])
                 # Unassigned detections are included in occupancy but not attributed alerts.
                 zone_count = len(inside_ids) + unassigned_inside
@@ -140,11 +184,12 @@ def run(args):
                 if panel.size:
                     cv2.addWeighted(np.full_like(panel,18), .78, panel, .22, 0, panel)
                     lines = ['UC4: RESTRICTED AREA MONITORING',
-                             f'{"Camera time" if camera_start else "Elapsed time"}: {clock}',
+                             f'Camera ID: {args.camera_id}   Camera time: {clock}',
                              f'Occupancy: {len(detections)}   In restricted area: {zone_count}',
                              'Employee ID: ' + (', '.join(f'EMP-{tid:03d}' for tid in violating[:3]) or 'None'),
                              'Status: ' + ('VIOLATION DETECTED' if violating else ('ENTRY PENDING' if zone_count else 'NO ENTRY DETECTED')),
-                             f'Alerts raised: {alert_count}', f'Entry threshold: {args.min_duration:g} sec']
+                             f'Alerts raised: {alert_count}',
+                             'Inside zone duration: ' + (', '.join(f'{int(t - episodes[tid]["start"])} s' for tid in sorted(inside_ids)[:2]) or 'None')]
                     for i, line in enumerate(lines):
                         cv2.putText(panel,line,(10,24+i*27),cv2.FONT_HERSHEY_SIMPLEX,.5,(255,255,255),1,cv2.LINE_AA)
                 writer.write(frame)
@@ -172,7 +217,8 @@ if __name__ == '__main__':
     p.add_argument('--conf', type=float, default=.25)
     p.add_argument('--min-duration', type=float, default=0.0, help='Seconds inside before alert')
     p.add_argument('--max-gap', type=float, default=1.0, help='Seconds to retain a lost entry episode')
-    p.add_argument('--camera-start', help='Optional known camera start: YYYY-MM-DD HH:MM:SS; otherwise elapsed time')
+    p.add_argument('--camera-id', default='CAM-01')
+    p.add_argument('--camera-start', default='09:00:00', help='Simulated camera start time: HH:MM:SS')
     p.add_argument('--progress-every', type=int, default=24)
     args = p.parse_args()
     if args.progress_every < 1:

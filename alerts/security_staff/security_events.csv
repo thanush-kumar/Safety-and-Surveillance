@@ -1,0 +1,4 @@
+elapsed_seconds,camera_time_simulated,camera_id,event,duration_seconds
+16.00,09:00:16,CAM-01,tired_staged,0.00
+17.00,09:00:17,CAM-01,possible_dozing_staged,0.00
+26.00,09:00:26,CAM-01,possible_sleep_staged,9.00

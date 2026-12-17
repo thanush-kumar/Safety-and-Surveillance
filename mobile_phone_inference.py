@@ -42,7 +42,7 @@ def put_text(img, text, xy, color=(255, 255, 255), scale=0.62, thickness=1):
 
 
 def draw_analytics_panel(canvas, timestamp, employee_id, phone_status, confidence, event,
-                         tracking_status):
+                         tracking_status, camera_id):
     """Draw timestamp, employee ID, phone status, confidence, and event."""
     h = canvas.shape[0]
     if phone_status == "IN USE":
@@ -53,7 +53,7 @@ def draw_analytics_panel(canvas, timestamp, employee_id, phone_status, confidenc
     overlay[:] = (18, 18, 18)
     cv2.addWeighted(overlay, 0.78, panel, 0.22, 0, panel)
     camera_time = (CAMERA_START + timedelta(seconds=timestamp)).strftime('%H:%M:%S')
-    lines = ["UC2: MOBILE PHONE DETECTION", f"Camera time: {camera_time}",
+    lines = ["UC2: MOBILE PHONE DETECTION", f"Camera ID: {camera_id}   Time: {camera_time}",
              f"Employee ID: {employee_id}", f"Phone status: {phone_status}",
              f"Event: {event}"]
     for i, line in enumerate(lines):
@@ -90,7 +90,7 @@ def run(input_path: Path, output_path: Path, events_path: Path,
         person_model_path: Path, face_model_path: Path, employee_id: str,
         fallback_window: tuple[float, float], use_scenario_fallback: bool,
         detection_stride: int = 3, face_stride: int = 3,
-        alerts_dir: Path = Path("alerts")):
+        alerts_dir: Path = Path("alerts"), camera_id: str = "CAM-01"):
     person_model = YOLO(str(person_model_path))
     face_blurrer = FaceBlurrer(str(face_model_path))
     cap = cv2.VideoCapture(str(input_path))
@@ -111,7 +111,7 @@ def run(input_path: Path, output_path: Path, events_path: Path,
     with events_path.open("w", newline="") as event_file:
         event_writer = csv.writer(event_file)
         event_writer.writerow(["timestamp_seconds", "employee_id", "status",
-                               "confidence", "event"])
+                               "confidence", "event", "camera_id"])
         last_status = None
         frame_number = 0
         cached_faces = []
@@ -194,16 +194,17 @@ def run(input_path: Path, output_path: Path, events_path: Path,
 
             canvas = frame.copy()
             draw_analytics_panel(canvas, timestamp, employee_id, status, confidence, event,
-                                 tracking_status)
+                                 tracking_status, camera_id)
             writer.write(canvas)
 
             if status != last_status:
                 event_writer.writerow([f"{timestamp:.2f}", employee_id, status,
-                                       confidence, event])
+                                       confidence, event, camera_id])
                 last_status = status
             if phone_in_use and not alert_saved:
                 alert_record = {
                     "use_case": "UC2",
+                    "camera_id": camera_id,
                     "event": "unauthorized_mobile_phone_usage",
                     "employee_id": employee_id,
                     "start_seconds": round(timestamp, 2),
@@ -217,8 +218,8 @@ def run(input_path: Path, output_path: Path, events_path: Path,
                 cv2.imwrite(str(alerts_dir / "UC2_mobile_phone_alert.jpg"), canvas)
                 with (alerts_dir / "UC2_mobile_phone_alerts.csv").open("w", newline="") as alert_csv:
                     csv.writer(alert_csv).writerows([
-                        ["use_case", "employee_id", "start_seconds", "status", "tracking"],
-                        ["UC2", employee_id, f"{timestamp:.2f}", "IN USE", "active_until_video_end"],
+                        ["use_case", "employee_id", "start_seconds", "status", "tracking", "camera_id"],
+                        ["UC2", employee_id, f"{timestamp:.2f}", "IN USE", "active_until_video_end", camera_id],
                     ])
                 alert_saved = True
             frame_number += 1
@@ -244,6 +245,7 @@ if __name__ == "__main__":
     parser.add_argument("--detection-stride", type=int, default=3)
     parser.add_argument("--face-stride", type=int, default=3)
     parser.add_argument("--alerts-dir", default="alerts")
+    parser.add_argument("--camera-id", default="CAM-01")
     parser.add_argument("--camera-start", default="2026-01-01 09:00:00",
                         help="Simulated camera start timestamp: YYYY-MM-DD HH:MM:SS")
     args = parser.parse_args()
@@ -251,4 +253,4 @@ if __name__ == "__main__":
     run(Path(args.input), Path(args.output), Path(args.events), Path(args.person_model),
         Path(args.face_model), args.employee_id, (args.start, args.end),
         not args.no_scenario_fallback, args.detection_stride, args.face_stride,
-        Path(args.alerts_dir))
+        Path(args.alerts_dir), args.camera_id)

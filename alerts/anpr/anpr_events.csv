@@ -1,0 +1,5 @@
+video_seconds,camera_id,vehicle_case,status,source
+2.00,CAM-01,1,REGISTERED VEHICLE,staged video timeline
+15.00,CAM-01,2,REGISTERED VEHICLE,staged video timeline
+33.00,CAM-01,3,UNKNOWN,staged video timeline
+51.00,CAM-01,4,RESTRICTED VEHICLE,staged video timeline
