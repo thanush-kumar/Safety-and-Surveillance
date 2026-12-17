@@ -153,8 +153,9 @@ def main(args):
                     color = (0,0,255) if tr['alerted'] else (0,190,255)
                     cv2.rectangle(frame, (x,y), (x+bw,y+bh), color, 2)
                     cv2.putText(frame, f'OBS-{tid:03d}', (x,max(20,y-6)), cv2.FONT_HERSHEY_SIMPLEX,.5,color,1,cv2.LINE_AA)
-                scenario_active = args.scenario and args.scenario_start <= t < args.scenario_start + args.scenario_duration
-                scenario_box_visible = args.scenario and args.scenario_box_start <= t < args.scenario_start + args.scenario_duration
+                scenario_not_ended = args.scenario_duration is None or t < args.scenario_start + args.scenario_duration
+                scenario_active = args.scenario and args.scenario_start <= t and scenario_not_ended
+                scenario_box_visible = args.scenario and args.scenario_box_start <= t and scenario_not_ended
                 if scenario_box_visible:
                     x, y, bw, bh = obstacle_box
                     x, y, bw, bh = round(x*w), round(y*h), round(bw*w), round(bh*h)
@@ -182,7 +183,7 @@ def main(args):
                              f'Active obstacles: {1 if scenario_active else len(active)}',
                              'Obstacle IDs: '+('OBS-001' if scenario_active else (', '.join(f'OBS-{tid:03d}' for tid,_ in active) or 'None'))]
                     if args.scenario:
-                        lines.append(f'Alert duration: {args.scenario_duration:g} sec')
+                        lines.append(f'Alert after: {args.scenario_start-args.scenario_box_start:g} sec')
                     for i,line in enumerate(lines):
                         cv2.putText(panel,line,(10,24+i*27),cv2.FONT_HERSHEY_SIMPLEX,.5,(255,255,255),1,cv2.LINE_AA)
                 writer.write(frame)
@@ -205,7 +206,8 @@ if __name__ == '__main__':
     p.add_argument('--scenario', action='store_true', help='Use the drawn obstacle box and timed demonstration alert')
     p.add_argument('--scenario-start', type=float, default=13.0)
     p.add_argument('--scenario-box-start', type=float, default=3.0)
-    p.add_argument('--scenario-duration', type=float, default=10.0)
+    p.add_argument('--scenario-duration', type=float, default=None,
+                   help='Optional alert duration; by default it continues to the video end')
     p.add_argument('--output', type=Path, default=Path('outputs/UC5_pathway_obstacles.mp4'))
     p.add_argument('--alerts-dir', type=Path, default=Path('alerts/uc5_pathway_obstacles'))
     p.add_argument('--model', type=Path, default=Path('yolov9c.pt'))
