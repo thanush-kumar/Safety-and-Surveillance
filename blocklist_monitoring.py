@@ -22,7 +22,7 @@ def draw_people(video,path):
     if not ok:raise RuntimeError(f'Cannot read {video}')
     h,w=frame.shape[:2];boxes=[]
     for i in (1,2):
-        title=f'Select blocklisted person {i}: drag box; Enter saves; Esc cancels'
+        title=f'Select BLACKLISTED person {i}: drag box; Enter saves; Esc cancels'
         cv2.namedWindow(title,cv2.WINDOW_NORMAL);cv2.resizeWindow(title,min(w,1280),min(h,720))
         print(title,flush=True)
         try:x,y,bw,bh=cv2.selectROI(title,frame,fromCenter=False,showCrosshair=True)
@@ -175,7 +175,7 @@ def main(a):
                     selected_id=selected_tracks.get(tid)
                     flagged=selected_id is not None and people[selected_id]['before']
                     color=(0,0,255) if flagged else (0,220,0)
-                    label=f'BLOCKLIST-{tid:03d}' if selected_id is not None else f'PERSON-{tid:03d}'
+                    label=f'BLACKLISTED-{tid:03d}' if selected_id is not None else f'PERSON-{tid:03d}'
                     if tid in security_ids:label=f'SECURITY-{tid:03d} (EST.)'
                     cv2.rectangle(frame,(x1,y1),(x2,y2),color,1)
                     cv2.putText(frame,label,(x1,max(20,y1-6)),0,.45,color,1,cv2.LINE_AA)
@@ -191,15 +191,15 @@ def main(a):
                     x1,y1,x2,y2=tracks[security_id];cv2.rectangle(frame,(x1,y1),(x2,y2),(0,220,0),2);cv2.putText(frame,'SECURITY (EST.)',(x1,max(20,y1-6)),0,.5,(0,220,0),1)
                 active=[f'{p["track"]:03d}' for p in people.values() if p['alert'] and p['track'] is not None]
                 if active:
-                    cv2.rectangle(frame,(0,0),(w,48),(0,0,190),-1);cv2.putText(frame,'ALERT: BLOCKLISTED PEOPLE '+', '.join(active),(12,32),0,.7,(255,255,255),2)
+                    cv2.rectangle(frame,(0,0),(w,48),(0,0,190),-1);cv2.putText(frame,'ALERT: BLACKLISTED PEOPLE '+', '.join(active),(12,32),0,.7,(255,255,255),2)
                 top=55 if active else 8;panel=frame[top:min(h,top+285),10:min(w,530)]
                 if panel.size:
                     cv2.addWeighted(np.zeros_like(panel),.8,panel,.2,0,panel)
-                    lines=['BLOCKLIST MONITORING',f'Camera ID: {a.camera_id}  Time: {clock}',
+                    lines=['BLACKLISTED MONITORING',f'Camera ID: {a.camera_id}  Time: {clock}',
                            f'People visible: {sum(tid not in security_ids for tid in tracks)}',f'Faces detected: {len(visitor_faces)}',
                            f'People entered: {len(entered)}',
                            f'Security staff: {"PRESENT" if any(tid in tracks for tid in security_ids) else "NOT DETECTED"}',
-                           'Blocklisted people: '+(', '.join(f'{p["track"]:03d}' if p['track'] is not None else 'pending' for p in people.values()) or 'None')]+[f'ID {p["track"] if p["track"] is not None else "pending"}: {p["status"]}' for p in people.values()]
+                           'BLACKLISTED PEOPLE: '+(', '.join(f'{p["track"]:03d}' if p['track'] is not None else 'pending' for p in people.values()) or 'None')]+[f'ID {p["track"] if p["track"] is not None else "pending"}: {p["status"]}' for p in people.values()]
                     for j,line in enumerate(lines):cv2.putText(panel,line,(10,24+j*30),0,.52,(255,255,255),1,cv2.LINE_AA)
                 writer.write(frame);frame_no+=1;progress.update(1)
     finally:progress.close();cap.release();writer.release()
