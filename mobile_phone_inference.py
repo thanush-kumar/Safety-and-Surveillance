@@ -11,6 +11,8 @@ from pathlib import Path
 
 import cv2
 import numpy as np
+import torch
+from tqdm import tqdm
 from ultralytics import YOLO
 
 from face_blur import FaceBlurrer
@@ -39,6 +41,50 @@ def manual_phone_box(t, width, height):
 
 def put_text(img, text, xy, color=(255, 255, 255), scale=0.62, thickness=1):
     cv2.putText(img, text, xy, cv2.FONT_HERSHEY_SIMPLEX, scale, color, thickness, cv2.LINE_AA)
+
+
+def remove_duplicate_phone_boxes(detections):
+    """Keep the highest-confidence box when phone detections overlap heavily."""
+    kept = []
+    for confidence, box in sorted(detections, key=lambda item: item[0], reverse=True):
+        x1, y1, x2, y2 = box
+        area = max(0, x2-x1) * max(0, y2-y1)
+        if not area:
+            continue
+        duplicate = False
+        for _, other in kept:
+            a1, b1, a2, b2 = other
+            other_area = max(0, a2-a1) * max(0, b2-b1)
+            overlap = max(0, min(x2,a2)-max(x1,a1)) * max(0, min(y2,b2)-max(y1,b1))
+            if other_area and (overlap / min(area, other_area) >= .5 or overlap / (area + other_area - overlap) >= .35):
+                duplicate = True
+                break
+        if not duplicate:
+            kept.append((confidence, box))
+    return kept
+
+
+def assign_person_ids(boxes, tracks, next_id, timestamp, max_gap=2.0):
+    """Associate person boxes by overlap; IDs are video-session labels."""
+    tracks = {tid: item for tid, item in tracks.items() if timestamp - item[1] <= max_gap}
+    pairs = []
+    for i, box in enumerate(boxes):
+        x1,y1,x2,y2=box
+        for tid,(old,_) in tracks.items():
+            a1,b1,a2,b2=old
+            inter=max(0,min(x2,a2)-max(x1,a1))*max(0,min(y2,b2)-max(y1,b1))
+            union=(x2-x1)*(y2-y1)+(a2-a1)*(b2-b1)-inter
+            if union > 0 and inter / union >= .25:
+                pairs.append((inter/union,i,tid))
+    assigned={};used=set()
+    for _,i,tid in sorted(pairs,reverse=True):
+        if i not in assigned and tid not in used:
+            assigned[i]=tid;used.add(tid)
+    for i,box in enumerate(boxes):
+        if i not in assigned:
+            assigned[i]=next_id;next_id+=1
+        tracks[assigned[i]]=(box,timestamp)
+    return [assigned[i] for i in range(len(boxes))],tracks,next_id
 
 
 def draw_analytics_panel(canvas, timestamp, employee_id, phone_status, confidence, event,
@@ -91,8 +137,17 @@ def run(input_path: Path, output_path: Path, events_path: Path,
         fallback_window: tuple[float, float], use_scenario_fallback: bool,
         detection_stride: int = 3, face_stride: int = 3,
         alerts_dir: Path = Path("alerts"), camera_id: str = "CAM-01"):
+    device = 'cpu'
+    if torch.cuda.is_available():
+        try:
+            torch.ones(1, device='cuda:0').add_(1)
+            torch.cuda.synchronize()
+            device = '0'
+        except (RuntimeError, AssertionError) as exc:
+            print(f'CUDA test failed ({exc}); using CPU', flush=True)
+    print(f'Inference device: {device}', flush=True)
     person_model = YOLO(str(person_model_path))
-    face_blurrer = FaceBlurrer(str(face_model_path))
+    face_blurrer = FaceBlurrer(str(face_model_path), device=device)
     cap = cv2.VideoCapture(str(input_path))
     if not cap.isOpened():
         raise RuntimeError(f"Could not open input video: {input_path}")
@@ -117,98 +172,109 @@ def run(input_path: Path, output_path: Path, events_path: Path,
         cached_faces = []
         cached_phone_boxes = []
         cached_person_boxes = []
+        cached_person_ids = []
+        person_tracks = {}
+        next_person_id = 1
+        active_person_id = None
         cached_phone_conf = 0.0
         cached_person_conf = 0.0
-        last_phone_box = None
         alert_saved = False
+        last_phone_time = None
+        progress = tqdm(total=int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) or None, desc='Processing', unit='frame')
         while True:
             ok, frame = cap.read()
             if not ok:
                 break
             timestamp = frame_number / fps
 
-            # Blur every detected face before writing the frame.
+            # Detect on the original frame; blur the output after inference.
             if frame_number % face_stride == 0:
                 cached_faces = face_blurrer.detect_faces(frame)
-            faces = cached_faces
-            frame = face_blurrer.blur_faces(frame, faces)
-
             if frame_number % detection_stride == 0:
-                result = person_model.track(
-                    frame, persist=True, classes=[PERSON_CLASS, PHONE_CLASS],
-                    conf=0.20, imgsz=640, verbose=False, tracker="bytetrack.yaml",
+                result = person_model.predict(
+                    frame, classes=[PERSON_CLASS, PHONE_CLASS],
+                    conf=0.15, imgsz=960, device=device, verbose=False,
                 )[0]
-                cached_phone_conf = 0.0
-                cached_person_conf = 0.0
-                cached_phone_boxes = []
+                candidates = []
                 cached_person_boxes = []
                 if result.boxes is not None:
                     for box in result.boxes:
                         cls = int(box.cls[0])
                         conf = float(box.conf[0])
-                        x1, y1, x2, y2 = map(int, box.xyxy[0].tolist())
+                        coords = tuple(map(int, box.xyxy[0].tolist()))
                         if cls == PHONE_CLASS:
-                            cached_phone_conf = max(cached_phone_conf, conf)
-                            cached_phone_boxes.append((x1, y1, x2, y2))
+                            candidates.append((conf, coords))
                         elif cls == PERSON_CLASS:
-                            cached_person_conf = max(cached_person_conf, conf)
-                            cached_person_boxes.append((x1, y1, x2, y2))
-            phone_conf = cached_phone_conf
-            person_conf = cached_person_conf
+                            cached_person_boxes.append(coords)
+                cached_person_ids, person_tracks, next_person_id = assign_person_ids(
+                    cached_person_boxes, person_tracks, next_person_id, timestamp)
+                associated = []
+                phone_person_ids = []
+                for conf, (px1, py1, px2, py2) in candidates:
+                    px, py = (px1+px2)/2, (py1+py2)/2
+                    for (x1, y1, x2, y2), person_id in zip(cached_person_boxes, cached_person_ids):
+                        margin = .1 * (x2-x1)
+                        if x1-margin <= px <= x2+margin and y1 <= py <= y2 and timestamp >= fallback_window[0]:
+                            associated.append((conf, (px1, py1, px2, py2)))
+                            phone_person_ids.append((conf, person_id))
+                            break
+                associated = remove_duplicate_phone_boxes(associated)
+                cached_phone_boxes = [coords for _, coords in associated]
+                cached_phone_conf = max((conf for conf, _ in associated), default=0.0)
+                if associated:
+                    last_phone_time = timestamp
+                    active_person_id = max(phone_person_ids)[1]
             phone_boxes = cached_phone_boxes
             person_boxes = cached_person_boxes
-            manual_box = (manual_phone_box(timestamp, width, height)
-                          if use_scenario_fallback and timestamp >= fallback_window[0] else None)
-            if timestamp < fallback_window[0]:
-                phone_boxes = []
-            if manual_box is not None:
-                phone_boxes = [manual_box]
-
-            # Once the employee takes the mobile at the configured start time,
-            # keep the last mobile position available for the rest of the clip.
-            # New detector boxes refresh this tracked position.
-            if phone_boxes:
-                last_phone_box = phone_boxes[0]
-            # Do not draw an old box as if it were a current phone detection.
-
-            model_phone_detected = bool(phone_boxes)
-            in_expected_window = fallback_window[0] <= timestamp <= fallback_window[1]
-            tracking_started = timestamp >= fallback_window[0]
-            phone_in_use = tracking_started and (use_scenario_fallback or model_phone_detected)
+            phone_in_use = last_phone_time is not None and timestamp - last_phone_time <= .75
+            display_id = f"EMP-{active_person_id:03d}" if phone_in_use and active_person_id is not None else "None"
             status = "IN USE" if phone_in_use else "CLEAR"
-            confidence = f"{phone_conf:.2f}" if cached_phone_boxes else "N/A (scenario)"
+            confidence = f"{cached_phone_conf:.2f}" if phone_boxes else "N/A"
             event = "UNAUTHORIZED PHONE USAGE" if phone_in_use else "NO VIOLATION"
-            tracking_status = "MANUAL BOX" if manual_box else ("DETECTED" if cached_phone_boxes else "WAITING")
+            tracking_status = "DETECTED" if phone_boxes else "WAITING"
+            original = frame
+            frame = face_blurrer.blur_faces(frame, cached_faces)
+            # Keep phone pixels visible only outside detected face rectangles.
+            # Face pixels remain blurred even when a phone overlaps the face.
+            for px1, py1, px2, py2 in phone_boxes:
+                px1, py1, px2, py2 = max(0,px1), max(0,py1), min(width,px2), min(height,py2)
+                if px2 <= px1 or py2 <= py1:
+                    continue
+                mask = np.ones((py2-py1, px2-px1), dtype=bool)
+                for fx1,fy1,fx2,fy2,_ in cached_faces:
+                    ax, ay, bx, by = max(px1,fx1), max(py1,fy1), min(px2,fx2), min(py2,fy2)
+                    if ax < bx and ay < by:
+                        mask[ay-py1:by-py1, ax-px1:bx-px1] = False
+                target = frame[py1:py2,px1:px2]
+                target[mask] = original[py1:py2,px1:px2][mask]
 
-            for x1, y1, x2, y2 in person_boxes:
-                # Conservative head-area fallback when face detection misses a face.
-                hx1, hx2 = max(0, x1), min(width, x2)
-                hy1, hy2 = max(0, y1), min(height, y1 + int((y2-y1)*0.27))
-                if hx2 > hx1 and hy2 > hy1:
-                    frame[hy1:hy2, hx1:hx2] = cv2.GaussianBlur(frame[hy1:hy2, hx1:hx2], (51, 51), 25)
+            for (x1, y1, x2, y2), person_id in zip(person_boxes, cached_person_ids):
                 cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 200, 0), 2)
-                put_text(frame, employee_id, (x1, max(24, y1 - 8)), (0, 220, 0), 0.62, 2)
+                label_y = max(80, y1 + 24)
+                if x1 < PANEL_WIDTH and 58 <= label_y < 214:
+                    label_y = max(24, min(height-5, y2-8))
+                put_text(frame, f"EMP-{person_id:03d}", (x1 + 4, label_y), (0, 220, 0), 0.62, 2)
             for x1, y1, x2, y2 in phone_boxes:
                 cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 0, 255), 1, cv2.LINE_AA)
                 put_text(frame, "MOBILE DETECTED", (x1, max(24, y1 - 5)), (0, 0, 255), 0.42, 1)
 
             canvas = frame.copy()
-            draw_analytics_panel(canvas, timestamp, employee_id, status, confidence, event,
+            draw_analytics_panel(canvas, timestamp, display_id, status, confidence, event,
                                  tracking_status, camera_id)
             writer.write(canvas)
 
-            if status != last_status:
-                event_writer.writerow([f"{timestamp:.2f}", employee_id, status,
+            if (status, display_id) != last_status:
+                event_writer.writerow([f"{timestamp:.2f}", display_id, status,
                                        confidence, event, camera_id])
-                last_status = status
+                last_status = (status, display_id)
             if phone_in_use and not alert_saved:
                 alert_record = {
                     "use_case": "UC2",
                     "camera_id": camera_id,
                     "event": "unauthorized_mobile_phone_usage",
-                    "employee_id": employee_id,
+                    "employee_id": display_id,
                     "start_seconds": round(timestamp, 2),
-                    "tracking": "active_until_video_end",
+                    "tracking": "phone_detection",
                     "status": "IN USE",
                     "confidence": confidence,
                     "output_video": str(output_path),
@@ -219,10 +285,13 @@ def run(input_path: Path, output_path: Path, events_path: Path,
                 with (alerts_dir / "UC2_mobile_phone_alerts.csv").open("w", newline="") as alert_csv:
                     csv.writer(alert_csv).writerows([
                         ["use_case", "employee_id", "start_seconds", "status", "tracking", "camera_id"],
-                        ["UC2", employee_id, f"{timestamp:.2f}", "IN USE", "active_until_video_end", camera_id],
+                        ["UC2", display_id, f"{timestamp:.2f}", "IN USE", "phone_detection", camera_id],
                     ])
                 alert_saved = True
             frame_number += 1
+            progress.set_postfix(status=status, refresh=False)
+            progress.update(1)
+        progress.close()
 
     cap.release()
     writer.release()
@@ -238,10 +307,10 @@ if __name__ == "__main__":
     parser.add_argument("--person-model", default="yolov9c.pt")
     parser.add_argument("--face-model", default="face_yolov8n.pt")
     parser.add_argument("--employee-id", default="EMP-001")
-    parser.add_argument("--start", type=float, default=7.0)
-    parser.add_argument("--end", type=float, default=20.0)
+    parser.add_argument("--start", type=float, default=5.0, help="Begin phone detection at this video time in seconds (default: 5)")
+    parser.add_argument("--end", type=float, default=20.0, help=argparse.SUPPRESS)
     parser.add_argument("--no-scenario-fallback", action="store_true",
-                        help="Only report phone detections from the model")
+                        help=argparse.SUPPRESS)
     parser.add_argument("--detection-stride", type=int, default=3)
     parser.add_argument("--face-stride", type=int, default=3)
     parser.add_argument("--alerts-dir", default="alerts")

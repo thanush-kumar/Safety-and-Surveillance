@@ -13,7 +13,7 @@ import cv2
 import torch
 import numpy as np
 from ultralytics import YOLO
-from shapely.geometry import LineString
+from shapely.geometry import LineString, box as geometry_box
 from face_blur import FaceBlurrer
 
 
@@ -138,7 +138,6 @@ def run(args):
     previous = set()
     last_positions = {}
     permitted = set()
-    has_exited = set()
     frame_no = 0
     with (args.alerts_dir / 'pathway_events.csv').open('w', newline='') as f:
         log = csv.writer(f)
@@ -157,16 +156,19 @@ def run(args):
                     for box, tid in zip(result.boxes.xyxy.cpu().numpy(), result.boxes.id.int().cpu().tolist()):
                         x1,y1,x2,y2 = map(int, box)
                         foot = ((x1+x2)//2, y2)
-                        outside = cv2.pointPolygonTest(polygon, foot, False) < 0
+                        outside = cv2.pointPolygonTest(polygon, foot, True) < -args.pathway_tolerance
                         last = last_positions.get(tid)
-                        if not outside and tid in has_exited:
-                            permitted.discard(tid)
-                            has_exited.discard(tid)
-                        if exit_line is not None and last is not None and last[0] != foot:
-                            if not last[1] and LineString([last[0], foot]).intersects(exit_line):
-                                permitted.add(tid)
-                        if outside and tid in permitted:
-                            has_exited.add(tid)
+                        # Touching the exit with any part of the tracked person
+                        # counts as reaching it, even if their footpoint skips over
+                        # the line or is already just outside the pathway.
+                        reaches_exit = False
+                        if exit_line is not None:
+                            person_box = geometry_box(x1, y1, x2, y2)
+                            reaches_exit = exit_line.distance(person_box) <= args.exit_tolerance
+                            if last is not None and last[0] != foot:
+                                reaches_exit |= LineString([last[0], foot]).distance(exit_line) <= args.exit_tolerance
+                        if reaches_exit:
+                            permitted.add(tid)
                         last_positions[tid] = (foot, outside)
                         violation = outside and tid not in permitted
                         detections.append((tid, (x1,y1,x2,y2), foot, violation))
@@ -195,7 +197,7 @@ def run(args):
                 if panel.size:
                     overlay = np.full_like(panel,18)
                     cv2.addWeighted(overlay,.78,panel,.22,0,panel)
-                    inside_count = sum(cv2.pointPolygonTest(polygon, foot, False) >= 0 for _, _, foot, _ in detections)
+                    inside_count = sum(cv2.pointPolygonTest(polygon, foot, True) >= -args.pathway_tolerance for _, _, foot, _ in detections)
                     lines = ['UC3: PATHWAY MONITORING', f'Camera ID: {args.camera_id}  Time: {camera_time}',
                              'Employee ID: '+(', '.join(employee_id(tid) for tid in sorted(outside_ids)) if outside_ids else 'None'),
                              f'Occupancy: {len(detections)}   On pathway: {inside_count}',
@@ -218,6 +220,8 @@ if __name__ == '__main__':
     p.add_argument('--draw-roi', action='store_true')
     p.add_argument('--exit-line', type=Path, default=Path('data/pathway_exit_line.json'))
     p.add_argument('--draw-exit-line', action='store_true', help='Draw the hidden permitted exit line')
+    p.add_argument('--pathway-tolerance', type=float, default=12.0, help='Pixel tolerance for footpoints near the pathway edge')
+    p.add_argument('--exit-tolerance', type=float, default=8.0, help='Pixel tolerance when a person reaches the exit line')
     p.add_argument('--output', type=Path, default=Path('outputs/UC3_pathway.mp4'))
     p.add_argument('--alerts-dir', type=Path, default=Path('alerts/uc3_pathway'))
     p.add_argument('--model', type=Path, default=Path('yolov9c.pt'))
@@ -226,6 +230,7 @@ if __name__ == '__main__':
     p.add_argument('--camera-id', default='CAM-01')
     p.add_argument('--camera-start', default='09:00:00', help='Simulated camera start time: HH:MM:SS')
     args = p.parse_args()
+    if args.exit_tolerance < 0 or args.pathway_tolerance < 0: p.error('Tolerances must be non-negative')
     if args.draw_roi:
         draw_roi(args.input, args.roi)
     elif args.draw_exit_line:

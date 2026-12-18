@@ -1,6 +1,2 @@
 elapsed_seconds,camera_time_simulated,employee_id_session,event,duration_seconds,camera_id
-11.36,09:00:11,EMP-003,restricted_area_entry,0.00,CAM-05
-12.44,09:00:12,EMP-004,restricted_area_entry,0.00,CAM-05
-12.64,09:00:12,EMP-003,restricted_area_exit,1.28,CAM-05
-19.88,09:00:19,EMP-007,restricted_area_entry,0.00,CAM-05
-19.88,09:00:19,EMP-007,restricted_area_exit,0.00,CAM-05
+12.79,10:00:12,EMP-005,restricted_area_entry,0.00,CAM-05

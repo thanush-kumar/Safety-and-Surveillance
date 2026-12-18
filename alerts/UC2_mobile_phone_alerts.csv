@@ -1,2 +1,2 @@
 use_case,employee_id,start_seconds,status,tracking,camera_id
-UC2,EMP-001,7.00,IN USE,active_until_video_end,CAM-07
+UC2,EMP-001,5.00,IN USE,phone_detection,CAM-01

@@ -76,7 +76,7 @@ def main(a):
     if not writer.isOpened():cap.release();raise RuntimeError(f'Cannot create {a.output}')
     progress=tqdm(total=int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) or None,desc='Processing',unit='frame')
     base=datetime.strptime(a.camera_start,'%Y-%m-%d %H:%M:%S')
-    frame_no=0;tracks={};crossing_last={};entered=set();people={i:{'track':None,'last':None,'before':False,'alert':False,'status':'WAITING','history':deque(),'logged_stop':False} for i in (1,2)};security_id=None
+    frame_no=0;tracks={};crossing_last={};entered=set();people={i:{'track':None,'last':None,'before':False,'alert':False,'status':'WAITING','history':deque(),'logged_stop':False} for i in (1,2)};security_id=None;security_ids=set()
     try:
         with (a.alerts_dir/'blocklist_events.csv').open('w',newline='') as f:
             log=csv.writer(f);log.writerow(['video_seconds','camera_time_simulated','camera_id','selected_person','track_id','event','note'])
@@ -101,16 +101,34 @@ def main(a):
                     if t > a.match_seconds and any(p['track'] is None for p in people.values()):
                         missing=', '.join(str(i) for i,p in people.items() if p['track'] is None)
                         raise RuntimeError(f'No tracked person matched selection(s) {missing} within {a.match_seconds:g}s. Redraw the selections around each whole person or reduce --conf. Check the selected people manually; matching is not identity recognition.')
+                    # This video begins with a seated guard inside the booth.
+                    # Keep that track excluded even when a second guard appears.
+                    if t <= 2:
+                        selected_ids={p['track'] for p in people.values()}
+                        for tid,box in detections:
+                            cx=(box[0]+box[2])/2;cy=(box[1]+box[3])/2
+                            if tid not in selected_ids and cx >= .85*w and cy <= .5*h:
+                                security_ids.add(tid)
                     if security_id is None and t>=10:
                         candidates=[(tid,box) for tid,box in detections if tid not in {p['track'] for p in people.values()} and (box[0]+box[2])/2>w*.50 and box[3]-box[1]>h*.25 and box[3]>h*.5]
-                        if candidates:security_id=max(candidates,key=lambda v:v[1][0])[0]
+                        if candidates:
+                            security_id=max(candidates,key=lambda v:v[1][0])[0]
+                            security_ids.add(security_id)
                     guard=tracks.get(security_id)
                     for track_id, box in detections:
-                        if track_id == security_id: continue
+                        if track_id in security_ids: continue
                         x1,y1,x2,y2=box
                         foot=((x1+x2)//2,y2); previous=crossing_last.get(track_id)
                         old=previous[0] if previous is not None and t-previous[1]<=a.crossing_gap else None
-                        if old is not None and old != foot and foot[1] > old[1] and LineString([old,foot]).intersects(gate):
+                        # Count a track only when its footpoint crosses the actual
+                        # finite near-gate line toward the camera.
+                        crossed = old is not None and old != foot and foot[1] > old[1] and LineString([old,foot]).intersects(gate)
+                        # A person already beyond the line in the first frame is
+                        # included as an initial baseline, not an observed crossing.
+                        (ax,ay),(bx,by)=gate_xy
+                        started_past = (frame_no == 0 and ax != bx and min(ax,bx) <= foot[0] <= max(ax,bx)
+                                        and foot[1] > ay + (foot[0]-ax)*(by-ay)/(bx-ax))
+                        if crossed or started_past:
                             entered.add(track_id)
                         crossing_last[track_id]=(foot,t)
                     for i,p in people.items():
@@ -138,6 +156,12 @@ def main(a):
                         if p['status']=='STOPPED - SECURITY NEARBY' and not p['logged_stop']:
                             log.writerow([f'{t:.2f}',clock,a.camera_id,i,p['track'],'stopped_security_nearby','movement and proximity only']);f.flush();p['logged_stop']=True
                 detected_faces=faces.detect_faces(frame)
+                security_boxes=[tracks[tid] for tid in security_ids if tid in tracks]
+                visitor_faces=[]
+                for face in detected_faces:
+                    fx1,fy1,fx2,fy2,_=face;cx,cy=(fx1+fx2)/2,(fy1+fy2)/2
+                    if not any(x1<=cx<=x2 and y1<=cy<=y2 for x1,y1,x2,y2 in security_boxes):
+                        visitor_faces.append(face)
                 frame=faces.blur_faces(frame,detected_faces)
                 cv2.line(frame,*gate_xy,(0,255,255),2)
                 cv2.putText(frame,'NEAR GATE',gate_xy[0],0,.5,(0,255,255),2)
@@ -152,7 +176,7 @@ def main(a):
                     flagged=selected_id is not None and people[selected_id]['before']
                     color=(0,0,255) if flagged else (0,220,0)
                     label=f'BLOCKLIST-{tid:03d}' if selected_id is not None else f'PERSON-{tid:03d}'
-                    if tid==security_id:label=f'SECURITY-{tid:03d} (EST.)'
+                    if tid in security_ids:label=f'SECURITY-{tid:03d} (EST.)'
                     cv2.rectangle(frame,(x1,y1),(x2,y2),color,1)
                     cv2.putText(frame,label,(x1,max(20,y1-6)),0,.45,color,1,cv2.LINE_AA)
                 for i,p in people.items():
@@ -168,12 +192,13 @@ def main(a):
                 active=[f'{p["track"]:03d}' for p in people.values() if p['alert'] and p['track'] is not None]
                 if active:
                     cv2.rectangle(frame,(0,0),(w,48),(0,0,190),-1);cv2.putText(frame,'ALERT: BLOCKLISTED PEOPLE '+', '.join(active),(12,32),0,.7,(255,255,255),2)
-                top=55 if active else 8;panel=frame[top:min(h,top+255),10:min(w,530)]
+                top=55 if active else 8;panel=frame[top:min(h,top+285),10:min(w,530)]
                 if panel.size:
                     cv2.addWeighted(np.zeros_like(panel),.8,panel,.2,0,panel)
                     lines=['BLOCKLIST MONITORING',f'Camera ID: {a.camera_id}  Time: {clock}',
-                           f'People visible: {len(tracks)}',f'Faces detected: {len(detected_faces)}',
+                           f'People visible: {sum(tid not in security_ids for tid in tracks)}',f'Faces detected: {len(visitor_faces)}',
                            f'People entered: {len(entered)}',
+                           f'Security staff: {"PRESENT" if any(tid in tracks for tid in security_ids) else "NOT DETECTED"}',
                            'Blocklisted people: '+(', '.join(f'{p["track"]:03d}' if p['track'] is not None else 'pending' for p in people.values()) or 'None')]+[f'ID {p["track"] if p["track"] is not None else "pending"}: {p["status"]}' for p in people.values()]
                     for j,line in enumerate(lines):cv2.putText(panel,line,(10,24+j*30),0,.52,(255,255,255),1,cv2.LINE_AA)
                 writer.write(frame);frame_no+=1;progress.update(1)

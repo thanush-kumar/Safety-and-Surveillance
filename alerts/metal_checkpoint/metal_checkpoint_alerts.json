@@ -1,0 +1,35 @@
+[
+  {
+    "video_seconds": 11.0,
+    "camera_time_simulated": "09:00:11",
+    "camera_id": "CAM-01",
+    "employee_demo_id": "EMP-003",
+    "event": "metal_detected",
+    "alert": "METAL DETECTED - CHECK REQUIRED",
+    "indicator": "RED",
+    "source": "staged timeline",
+    "snapshot": "alert_000264.jpg"
+  },
+  {
+    "video_seconds": 33.0,
+    "camera_time_simulated": "09:00:33",
+    "camera_id": "CAM-01",
+    "employee_demo_id": "EMP-004",
+    "event": "metal_detected",
+    "alert": "METAL DETECTED - CHECK REQUIRED",
+    "indicator": "RED",
+    "source": "staged timeline",
+    "snapshot": "alert_000792.jpg"
+  },
+  {
+    "video_seconds": 35.0,
+    "camera_time_simulated": "09:00:35",
+    "camera_id": "CAM-01",
+    "employee_demo_id": "EMP-004",
+    "event": "sop_violation",
+    "alert": "SECURITY RECHECK BYPASSED",
+    "indicator": "RED",
+    "source": "staged timeline",
+    "snapshot": "alert_000840.jpg"
+  }
+]
