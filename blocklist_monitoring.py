@@ -186,7 +186,7 @@ def main(a):
                         matches=[f for f in detected_faces if x1 <= (f[0]+f[2])/2 <= x2 and y1 <= (f[1]+f[3])/2 <= y2]
                         if matches:
                             fx1,fy1,fx2,fy2,_=max(matches,key=lambda f:(f[2]-f[0])*(f[3]-f[1]))
-                            cv2.rectangle(frame,(fx1,fy1),(fx2,fy2),color,2);cv2.putText(frame,f'BLOCKLISTED {i}',(fx1,max(20,fy1-6)),0,.55,color,2)
+                            cv2.rectangle(frame,(fx1,fy1),(fx2,fy2),color,2);cv2.putText(frame,f'BLACKLISTED {i}',(fx1,max(20,fy1-6)),0,.55,color,2)
                 if security_id in tracks:
                     x1,y1,x2,y2=tracks[security_id];cv2.rectangle(frame,(x1,y1),(x2,y2),(0,220,0),2);cv2.putText(frame,'SECURITY (EST.)',(x1,max(20,y1-6)),0,.5,(0,220,0),1)
                 active=[f'{p["track"]:03d}' for p in people.values() if p['alert'] and p['track'] is not None]
