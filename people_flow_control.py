@@ -75,10 +75,7 @@ def main(args):
                 guard=next((b for tid,b in detections if tid==guard_id),None)
                 for tid,(x1,y1,x2,y2) in detections:
                     if tid==guard_id:continue
-                    entry=state.setdefault(tid,{'interaction':0.,'last_near':None,'checked':False,'exited':False,'approached':False})
-                    # Require a track to be observed before it reaches the exit.
-                    # This reduces duplicate alerts when a departing person's ID changes.
-                    if y2 < int(exit_poly[:,1].min() - .05*h): entry['approached']=True
+                    entry=state.setdefault(tid,{'interaction':0.,'last_near':None,'checked':False,'exited':False,'observed_outside':False,'last_inside':None})
                     if guard:
                         gx1,gy1,gx2,gy2=guard
                         distance=math.hypot((x1+x2-gx1-gx2)/2,(y1+y2-gy1-gy2)/2)/math.hypot(w,h)
@@ -92,7 +89,13 @@ def main(args):
                         elif entry['last_near'] is not None and t-entry['last_near']>args.max_gap:
                             entry['interaction']=0;entry['last_near']=None
                     inside=cv2.pointPolygonTest(exit_poly,((x1+x2)//2,y2),False)>=0
-                    if inside and entry['approached'] and not entry['exited']:
+                    # Count only an observed outside-to-inside transition. A new
+                    # tracker ID first seen inside the exit is not another exit.
+                    if not inside:
+                        entry['observed_outside']=True
+                    crossed=inside and entry['last_inside'] is False and entry['observed_outside']
+                    entry['last_inside']=inside
+                    if crossed and not entry['exited']:
                         entry['exited']=True;exit_count+=1
                         event='exit_after_interaction' if entry['checked'] else 'exit_check_not_confirmed'
                         if not entry['checked']:violation_count+=1;last_alert=t
@@ -107,12 +110,13 @@ def main(args):
                     cv2.rectangle(frame,(x1,y1),(x2,y2),color,2);cv2.putText(frame,label,(x1,max(20,y1-5)),0,.45,color,1,cv2.LINE_AA)
                 alert=t-last_alert<args.alert_seconds
                 if alert:
-                    cv2.rectangle(frame,(0,0),(w,50),(0,0,190),-1);cv2.putText(frame,'ALERT: EXIT - CHECK NOT CONFIRMED',(12,34),0,.7,(255,255,255),2)
+                    cv2.rectangle(frame,(0,0),(w,50),(0,0,190),-1);cv2.putText(frame,'ALERT: SECURITY SCREENING VIOLATION',(12,34),0,.7,(255,255,255),2)
                 top=55 if alert else 8;panel=frame[top:min(h,top+200),10:min(w,500)]
                 if panel.size:
                     cv2.addWeighted(np.zeros_like(panel),.8,panel,.2,0,panel)
                     occupancy=sum(1 for tid, _ in detections if tid != guard_id) if guard_id is not None else None
-                    lines=['PEOPLE FLOW CONTROL',f'Camera ID: {args.camera_id}',f'Camera time: {clock}',f'Staff: {"PRESENT" if guard is not None else "NOT DETECTED"}',f'Exits: {exit_count}   Review alerts: {violation_count}',f'Occupancy (excluding staff): {occupancy if occupancy is not None else "UNKNOWN"}']
+                    checked_count=sum(1 for entry in state.values() if entry['checked'])
+                    lines=['PEOPLE FLOW CONTROL',f'Camera ID: {args.camera_id}',f'Camera time: {clock}',f'Staff: {"PRESENT" if guard is not None else "NOT DETECTED"}',f'Exits: {exit_count}   People checked (est.): {checked_count}',f'Occupancy (excluding staff): {occupancy if occupancy is not None else "UNKNOWN"}']
                     for i,line in enumerate(lines):cv2.putText(panel,line,(10,24+i*28),0,.5,(255,255,255),1,cv2.LINE_AA)
                 writer.write(frame);frame_no+=1;progress.update(1)
     finally:

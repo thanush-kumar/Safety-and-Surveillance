@@ -1,5 +1,5 @@
 video_seconds,camera_time_simulated,camera_id,track_id,event,note
-7.67,09:00:07,CAM-01,1,exit_after_interaction,box overlap or proximity does not verify frisk
+7.83,09:00:07,CAM-01,1,exit_after_interaction,box overlap or proximity does not verify frisk
 16.83,09:00:16,CAM-01,2,exit_after_interaction,box overlap or proximity does not verify frisk
-26.17,09:00:26,CAM-01,4,exit_after_interaction,box overlap or proximity does not verify frisk
+26.17,09:00:26,CAM-01,11,exit_after_interaction,box overlap or proximity does not verify frisk
 32.83,09:00:32,CAM-01,6,exit_check_not_confirmed,box overlap or proximity does not verify frisk

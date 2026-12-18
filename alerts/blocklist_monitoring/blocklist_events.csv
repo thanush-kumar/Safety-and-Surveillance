@@ -1,7 +1,5 @@
 video_seconds,camera_time_simulated,camera_id,selected_person,track_id,event,note
-8.50,09:00:08,CAM-01,1,7,before_gate_crossed,session track
-8.83,09:00:08,CAM-01,2,8,before_gate_crossed,session track
-12.50,09:00:12,CAM-01,2,8,near_gate_alert,manual selection; identity not verified
-12.67,09:00:12,CAM-01,1,7,near_gate_alert,manual selection; identity not verified
+7.83,09:00:07,CAM-01,1,7,before_gate_alert,manual selection; identity not verified
+8.00,09:00:08,CAM-01,2,8,before_gate_alert,manual selection; identity not verified
 18.50,09:00:18,CAM-01,2,8,stopped_security_nearby,movement and proximity only
 21.67,09:00:21,CAM-01,1,7,stopped_security_nearby,movement and proximity only
