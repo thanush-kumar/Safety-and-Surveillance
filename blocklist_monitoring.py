@@ -175,11 +175,10 @@ def main(a):
                     selected_id=selected_tracks.get(tid)
                     flagged=selected_id is not None and people[selected_id]['before']
                     color=(0,0,255) if flagged else (0,220,0)
+                    label=f'BLACKLISTED-{tid:03d}' if selected_id is not None else f'PERSON-{tid:03d}'
+                    if tid in security_ids:label=f'SECURITY-{tid:03d} (EST.)'
                     cv2.rectangle(frame,(x1,y1),(x2,y2),color,1)
-                    if tid in security_ids:
-                        cv2.putText(frame,f'SECURITY-{tid:03d} (EST.)',(x1,max(20,y1-6)),0,.45,(0,220,0),1,cv2.LINE_AA)
-                    elif selected_id is None:
-                        cv2.putText(frame,f'PERSON-{tid:03d}',(x1,max(20,y1-6)),0,.45,color,1,cv2.LINE_AA)
+                    cv2.putText(frame,label,(x1,max(20,y1-6)),0,.45,color,1,cv2.LINE_AA)
                 for i,p in people.items():
                     box=tracks.get(p['track'])
                     if box:
@@ -187,7 +186,7 @@ def main(a):
                         matches=[f for f in detected_faces if x1 <= (f[0]+f[2])/2 <= x2 and y1 <= (f[1]+f[3])/2 <= y2]
                         if matches:
                             fx1,fy1,fx2,fy2,_=max(matches,key=lambda f:(f[2]-f[0])*(f[3]-f[1]))
-                            cv2.rectangle(frame,(fx1,fy1),(fx2,fy2),color,2);cv2.putText(frame,f'BLACKLISTED {i}',(fx1,max(20,fy1-6)),0,.55,color,2)
+                            cv2.rectangle(frame,(fx1,fy1),(fx2,fy2),color,2);cv2.putText(frame,'FACE',(fx1,max(20,fy1-6)),0,.55,(0,220,0),2)
                 if security_id in tracks:
                     x1,y1,x2,y2=tracks[security_id];cv2.rectangle(frame,(x1,y1),(x2,y2),(0,220,0),2);cv2.putText(frame,'SECURITY (EST.)',(x1,max(20,y1-6)),0,.5,(0,220,0),1)
                 active=[f'{p["track"]:03d}' for p in people.values() if p['alert'] and p['track'] is not None]
