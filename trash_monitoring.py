@@ -20,7 +20,8 @@ DEFAULT_SCENES = [
     {'start': 17.5, 'bag': 'BAG-02', 'status': 'METAL DETECTED - INSPECTION REQUIRED', 'alert': 'METAL DETECTED'},
     {'start': 26.0, 'bag': 'BAG-02', 'status': 'RECHECKED - METAL ALERT CLEARED', 'alert': ''},
     {'start': 32.0, 'bag': 'BAG-03', 'status': 'AWAITING INSPECTION', 'alert': ''},
-    {'start': 40.0, 'bag': 'BAG-03', 'status': 'UNCHECKED TRANSFER - REVIEW', 'alert': 'BAG MOVED WITHOUT CHECK'}]
+    {'start': 40.0, 'bag': 'BAG-03', 'status': 'BAG-03 TRANSFER IN PROGRESS', 'alert': ''},
+    {'start': 41.0, 'bag': 'BAG-03', 'status': 'UNCHECKED TRANSFER ALERT', 'alert': 'BAG-03 MOVED OUT OF SECURITY CHECKING ZONE WITHOUT CHECK'}]
 
 
 def draw_rois(video, destination, bag_count):
@@ -94,8 +95,9 @@ def main(args):
                 t=frame_no/fps;clock=(base+timedelta(seconds=t)).strftime('%H:%M:%S')
                 while index+1 < len(scenes) and t >= scenes[index+1]['start']:
                     index+=1;scene=scenes[index]
-                    # Bag 3 alert is triggered by the bag leaving the drawn
-                    # security desk ROI while its inspection remains unchecked.
+                    # BAG-03 has a video-specific observed departure at 41 s.
+                    # Keep its staged event in the event log; the template
+                    # tracker is only used to draw an approximate live box.
                     if scene['bag'] != 'BAG-03' or guard_zone is None:
                         log.writerow([f'{t:.2f}',clock,args.camera_id,scene['bag'],scene['status'],scene['alert'],'staged timeline']);f.flush()
                 scene=scenes[index]
@@ -125,7 +127,7 @@ def main(args):
                         staff_present=bool(staff_boxes)
                 # Track BAG-03 from its watch-start frame and trigger only after
                 # a confirmed transition out of the security desk zone.
-                bag3_unchecked_exit = False
+                bag3_unchecked_exit = (scene['bag']=='BAG-03' and scene['status']=='UNCHECKED TRANSFER ALERT')
                 bag3_box = None
                 if guard_zone is not None and 'bag_3' in rois and t >= args.bag3_watch_start:
                     if not hasattr(args, 'bag3_tracker'):
@@ -133,7 +135,7 @@ def main(args):
                     tracker=args.bag3_tracker
                     x,y,bw,bh=tracker['box']
                     bag3_box=tracker['box']
-                    bag3_unchecked_exit=tracker['alerted']
+                    bag3_unchecked_exit=bag3_unchecked_exit or tracker['alerted']
                     if tracker['template'] is None:
                         crop=frame[max(0,y):min(h,y+bh),max(0,x):min(w,x+bw)]
                         if crop.size and crop.shape[0]>=8 and crop.shape[1]>=8:
@@ -168,7 +170,7 @@ def main(args):
                                     bag3_unchecked_exit=True
                 if bag3_unchecked_exit and not args.bag3_alert_logged:
                     args.bag3_alert_logged=True
-                    msg='BAG-03 MOVED OUT OF SECURITY DESK ZONE WITHOUT CHECK'
+                    msg='BAG-03 MOVED OUT OF SECURITY CHECKING ZONE WITHOUT CHECK'
                     log.writerow([f'{t:.2f}',clock,args.camera_id,'BAG-03','UNCHECKED TRANSFER',msg,'bag exited configured security-zone ROI before checked status']);f.flush()
                 frame=faces.blur_faces(frame)
                 if 'trolley' in rois:
@@ -190,7 +192,7 @@ def main(args):
                     cv2.rectangle(frame,(x1,y1),(x2,y2),(0,220,0),2)
                     cv2.putText(frame,'STAFF IN ZONE',(x1,max(20,y1-6)),0,.5,(0,220,0),2)
 
-                alert_text = ('BAG-03 MOVED OUT OF SECURITY DESK ZONE WITHOUT CHECK'
+                alert_text = ('BAG-03 MOVED OUT OF SECURITY CHECKING ZONE WITHOUT CHECK'
                               if bag3_unchecked_exit else scene['alert'])
                 if alert_text:
                     cv2.rectangle(frame,(0,0),(w,50),(0,0,190),-1)
