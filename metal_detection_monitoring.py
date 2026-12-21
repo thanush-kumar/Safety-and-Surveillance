@@ -29,6 +29,7 @@ SCENES=[
 
 def main(a):
     if a.draw_roi:draw_roi(a.input,a.roi);return
+    if a.draw_indicator_roi:draw_roi(a.input,a.indicator_roi);return
     timeline=json.loads(a.timeline.read_text()) if a.timeline else SCENES
     required=('start','employee','indicator','status','queue','event','alert')
     if not isinstance(timeline,list) or not timeline or any(not all(k in s for k in required) for s in timeline):raise ValueError('Timeline must be a list of complete scene objects')
@@ -41,6 +42,11 @@ def main(a):
         pts=json.loads(a.roi.read_text())['points']
         if len(pts)<3 or any(len(p)!=2 or any(not 0<=v<=1 for v in p) for p in pts):raise ValueError('Invalid normalized checkpoint ROI')
         roi=np.array([[round(x*w),round(y*h)] for x,y in pts],np.int32)
+    indicator_roi=None
+    if a.indicator_roi.is_file():
+        pts=json.loads(a.indicator_roi.read_text())['points']
+        if len(pts)<3 or any(len(p)!=2 or any(not 0<=v<=1 for v in p) for p in pts):raise ValueError('Invalid normalized indicator ROI')
+        indicator_roi=np.array([[round(x*w),round(y*h)] for x,y in pts],np.int32)
     device='cpu'
     if torch.cuda.is_available():
         try:torch.ones(1,device='cuda:0').add_(1);torch.cuda.synchronize();device='0'
@@ -79,6 +85,8 @@ def main(a):
                 frame=faces.blur_faces(frame,face_boxes)
                 if roi is not None:
                     cv2.polylines(frame,[roi],True,(255,180,0),2);cv2.putText(frame,'CHECKPOINT ROI',tuple(roi[0]),0,.55,(255,180,0),2)
+                if indicator_roi is not None:
+                    cv2.polylines(frame,[indicator_roi],True,(0,255,255),2);cv2.putText(frame,'INDICATOR ROI',tuple(indicator_roi[0]),0,.5,(0,255,255),2)
                 # Associate the staged checkpoint employee with the nearest
                 # detected non-security person; this is not verified identity.
                 checkpoint_box=None
@@ -87,7 +95,10 @@ def main(a):
                     for box,tid in boxes:
                         if box == security_box: continue
                         x1,y1,x2,y2=box
-                        distance=cv2.pointPolygonTest(roi,((x1+x2)//2,(y1+y2)//2),True)
+                        center=((x1+x2)//2,(y1+y2)//2)
+                        # Prefer a person detected in the drawn indicator area;
+                        # fall back to the existing checkpoint association.
+                        distance=cv2.pointPolygonTest(indicator_roi if indicator_roi is not None else roi,center,True)
                         if distance >= -.15*w: candidates.append((distance,box))
                     if candidates: checkpoint_box=max(candidates,key=lambda item:item[0])[1]
                 for (x1,y1,x2,y2),tid in boxes:
@@ -125,6 +136,8 @@ if __name__=='__main__':
     p.add_argument('--output',type=Path,default=Path('outputs/metal_checkpoint_monitoring.mp4'))
     p.add_argument('--alerts-dir',type=Path,default=Path('alerts/metal_checkpoint'))
     p.add_argument('--roi',type=Path,default=Path('data/metal_checkpoint_roi.json'));p.add_argument('--draw-roi',action='store_true')
+    p.add_argument('--indicator-roi',type=Path,default=Path('data/metal_indicator_roi.json'))
+    p.add_argument('--draw-indicator-roi',action='store_true',help='Draw the metal detector indicator area used to associate the current employee')
     p.add_argument('--timeline',type=Path,help='Optional JSON list of staged scenes')
     p.add_argument('--model',type=Path,default=Path('yolov9c.pt'));p.add_argument('--face-model',type=Path,default=Path('face_yolov8n.pt'))
     p.add_argument('--camera-id',default='CAM-01');p.add_argument('--camera-start',default='2026-01-01 09:00:00')
