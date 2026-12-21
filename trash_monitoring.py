@@ -132,6 +132,8 @@ def main(args):
                         args.bag3_tracker={'armed':False,'checked':False,'alerted':False,'box':pixels(rois['bag_3']),'template':None,'outside_count':0}
                     tracker=args.bag3_tracker
                     x,y,bw,bh=tracker['box']
+                    bag3_box=tracker['box']
+                    bag3_unchecked_exit=tracker['alerted']
                     if tracker['template'] is None:
                         crop=frame[max(0,y):min(h,y+bh),max(0,x):min(w,x+bw)]
                         if crop.size and crop.shape[0]>=8 and crop.shape[1]>=8:
@@ -161,10 +163,8 @@ def main(args):
                                 # Timeline scene can mark the recheck as complete.
                                 if scene['bag']=='BAG-03' and 'CHECKED' in scene['status'].upper():tracker['checked']=True
                                 if tracker['outside_count'] >= 3 and not tracker['checked']:
-                                    bag3_unchecked_exit=True
-                                if bag3_unchecked_exit and not tracker['alerted']:
                                     tracker['alerted']=True
-                                elif tracker['alerted']:
+                                if tracker['alerted']:
                                     bag3_unchecked_exit=True
                 if bag3_unchecked_exit and not args.bag3_alert_logged:
                     args.bag3_alert_logged=True

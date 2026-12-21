@@ -30,6 +30,8 @@ SCENES=[
 def main(a):
     if a.draw_roi:draw_roi(a.input,a.roi);return
     if a.draw_indicator_roi:draw_roi(a.input,a.indicator_roi);return
+    if a.draw_entry_roi:draw_roi(a.input,a.entry_roi);return
+    if a.draw_exit_roi:draw_roi(a.input,a.exit_roi);return
     timeline=json.loads(a.timeline.read_text()) if a.timeline else SCENES
     required=('start','employee','indicator','status','queue','event','alert')
     if not isinstance(timeline,list) or not timeline or any(not all(k in s for k in required) for s in timeline):raise ValueError('Timeline must be a list of complete scene objects')
@@ -47,6 +49,15 @@ def main(a):
         pts=json.loads(a.indicator_roi.read_text())['points']
         if len(pts)<3 or any(len(p)!=2 or any(not 0<=v<=1 for v in p) for p in pts):raise ValueError('Invalid normalized indicator ROI')
         indicator_roi=np.array([[round(x*w),round(y*h)] for x,y in pts],np.int32)
+    def load_polygon(path, label):
+        if not path.is_file():
+            return None
+        pts=json.loads(path.read_text())['points']
+        if len(pts)<3 or any(len(p)!=2 or any(not 0<=v<=1 for v in p) for p in pts):
+            raise ValueError(f'Invalid normalized {label} ROI')
+        return np.array([[round(x*w),round(y*h)] for x,y in pts],np.int32)
+    entry_roi=load_polygon(a.entry_roi,'entry')
+    exit_roi=load_polygon(a.exit_roi,'exit')
     device='cpu'
     if torch.cuda.is_available():
         try:torch.ones(1,device='cuda:0').add_(1);torch.cuda.synchronize();device='0'
@@ -58,6 +69,7 @@ def main(a):
     if not writer.isOpened():cap.release();raise RuntimeError(f'Cannot create {a.output}')
     progress=tqdm(total=int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) or None,desc='Processing',unit='frame')
     base=datetime.strptime(a.camera_start,'%Y-%m-%d %H:%M:%S');frame_no=0;idx=-1;boxes=[];face_boxes=[];security_box=None; entered=set()
+    entry_inside=set();exit_inside=set();entry_counted=set();exit_counted=set()
     saved_alerts=[]; previous_alert=None
     (a.alerts_dir/'metal_checkpoint_alerts.json').write_text('[]\n')
     try:
@@ -87,6 +99,21 @@ def main(a):
                     cv2.polylines(frame,[roi],True,(255,180,0),2);cv2.putText(frame,'CHECKPOINT ROI',tuple(roi[0]),0,.55,(255,180,0),2)
                 if indicator_roi is not None:
                     cv2.polylines(frame,[indicator_roi],True,(0,255,255),2);cv2.putText(frame,'INDICATOR ROI',tuple(indicator_roi[0]),0,.5,(0,255,255),2)
+                if entry_roi is not None:
+                    cv2.polylines(frame,[entry_roi],True,(255,180,0),2);cv2.putText(frame,'ENTRY ROI',tuple(entry_roi[0]),0,.5,(255,180,0),2)
+                if exit_roi is not None:
+                    cv2.polylines(frame,[exit_roi],True,(0,165,255),2);cv2.putText(frame,'EXIT ROI',tuple(exit_roi[0]),0,.5,(0,165,255),2)
+                current_entry=set();current_exit=set()
+                for (x1,y1,x2,y2),tid in boxes:
+                    if tid is None or (x1,y1,x2,y2)==security_box: continue
+                    center=((x1+x2)//2,(y1+y2)//2)
+                    if entry_roi is not None and cv2.pointPolygonTest(entry_roi,center,False)>=0:
+                        current_entry.add(tid)
+                        if tid not in entry_inside: entry_counted.add(tid)
+                    if exit_roi is not None and cv2.pointPolygonTest(exit_roi,center,False)>=0:
+                        current_exit.add(tid)
+                        if tid not in exit_inside: exit_counted.add(tid)
+                entry_inside=current_entry;exit_inside=current_exit
                 # Associate the staged checkpoint employee with the nearest
                 # detected non-security person; this is not verified identity.
                 checkpoint_box=None
@@ -111,7 +138,7 @@ def main(a):
                 top=55 if scene['alert'] else 8;panel=frame[top:min(h,top+230),10:min(w,480)]
                 if panel.size:
                     cv2.addWeighted(np.zeros_like(panel),.8,panel,.2,0,panel)
-                    lines=['METAL CHECKPOINT (STAGED)',f'Camera ID: {a.camera_id}',f'Camera time: {clock}',f'Employee: {scene["employee"]}',f'Indicator: {scene["indicator"]}',f'Status: {scene["status"]}',f'Occupancy: {len(boxes) - (1 if security_box is not None else 0)}',f'People entered: {len(entered)}']
+                    lines=['METAL CHECKPOINT (STAGED)',f'Camera ID: {a.camera_id}',f'Camera time: {clock}',f'Employee: {scene["employee"]}',f'Indicator: {scene["indicator"]}',f'Status: {scene["status"]}',f'Occupancy: {len(boxes) - (1 if security_box is not None else 0)}',f'People entered: {len(entered)}',f'Entry ROI count: {len(entry_counted)}',f'Exit ROI count: {len(exit_counted)}']
                     for i,line in enumerate(lines):cv2.putText(panel,line,(10,23+28*i),0,.52,(255,255,255),1,cv2.LINE_AA)
                 alert_key=(scene['employee'],scene['alert']) if scene['alert'] else None
                 if alert_key is not None and alert_key != previous_alert:
@@ -138,6 +165,10 @@ if __name__=='__main__':
     p.add_argument('--roi',type=Path,default=Path('data/metal_checkpoint_roi.json'));p.add_argument('--draw-roi',action='store_true')
     p.add_argument('--indicator-roi',type=Path,default=Path('data/metal_indicator_roi.json'))
     p.add_argument('--draw-indicator-roi',action='store_true',help='Draw the metal detector indicator area used to associate the current employee')
+    p.add_argument('--entry-roi',type=Path,default=Path('data/metal_entry_roi.json'))
+    p.add_argument('--draw-entry-roi',action='store_true',help='Draw the person entry area')
+    p.add_argument('--exit-roi',type=Path,default=Path('data/metal_exit_roi.json'))
+    p.add_argument('--draw-exit-roi',action='store_true',help='Draw the person exit area')
     p.add_argument('--timeline',type=Path,help='Optional JSON list of staged scenes')
     p.add_argument('--model',type=Path,default=Path('yolov9c.pt'));p.add_argument('--face-model',type=Path,default=Path('face_yolov8n.pt'))
     p.add_argument('--camera-id',default='CAM-01');p.add_argument('--camera-start',default='2026-01-01 09:00:00')

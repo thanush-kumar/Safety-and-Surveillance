@@ -1,3 +1,5 @@
 video_seconds,camera_time_simulated,camera_id,bag_id,status,alert,source
 0.00,09:00:00,CAM-01,BAG-01,INSPECTION IN PROGRESS,,staged timeline
 5.00,09:00:05,CAM-01,BAG-01,CHECKED - TRANSFER ALLOWED,,staged timeline
+13.00,09:00:13,CAM-01,BAG-02,INSPECTION IN PROGRESS,,staged timeline
+17.50,09:00:17,CAM-01,BAG-02,METAL DETECTED - INSPECTION REQUIRED,METAL DETECTED,staged timeline
