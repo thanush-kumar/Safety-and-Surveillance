@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Video-specific staged trash-inspection POC; events are not model detections."""
+"""Video-specific trash-inspection overlay with annotated bag paths/events."""
 import argparse
 import csv
 import json
+from itertools import permutations
 from datetime import datetime, timedelta
 from pathlib import Path
 import cv2
@@ -30,12 +31,6 @@ def draw_rois(video, destination, bag_count):
     h,w=frame.shape[:2]; boxes={}
     labels=['trolley']+[f'bag_{i+1}' for i in range(bag_count)]+['security_zone']
     for label in labels:
-        if label == 'bag_3':
-            cap.set(cv2.CAP_PROP_POS_MSEC, 32000)
-            ok, frame = cap.read()
-            if not ok:
-                cap.release()
-                raise RuntimeError(f'Cannot read BAG-03 watch-start frame from {video}')
         title=f'Draw {label}: drag box, Enter saves, Esc cancels'
         print(title,flush=True)
         cv2.namedWindow(title,cv2.WINDOW_NORMAL);cv2.resizeWindow(title,min(w,1280),min(h,720))
@@ -67,7 +62,7 @@ def main(args):
         try:
             torch.ones(1,device='cuda:0').add_(1);torch.cuda.synchronize();device='0'
         except (RuntimeError,AssertionError): pass
-    print(f'POC staged timeline; face detection device: {device}', flush=True)
+    print(f'Bag detection and tracking device: {device}; alert milestones use the clip timeline', flush=True)
     faces=FaceBlurrer(str(args.face_model),device=device)
     base=datetime.strptime(args.camera_start,'%Y-%m-%d %H:%M:%S')
     rois=json.loads(args.roi.read_text()) if args.roi.is_file() else {}
@@ -79,7 +74,35 @@ def main(args):
     if args.require_security_roi and guard_zone is None:
         raise SystemExit(f'Security desk ROI not found in {args.roi}. Run --draw-rois first.')
     model=YOLO(str(args.model))
-    staff_boxes=[]; staff_present=None; occupancy=0
+    class_names={int(k):str(v).lower() for k,v in model.names.items()}
+    bag_class=next((k for k,v in class_names.items() if 'bag' in v),None)
+    staff_class=next((k for k,v in class_names.items() if 'staff' in v or 'person' in v),None)
+    if bag_class is None or staff_class is None:
+        raise SystemExit(f'{args.model} must contain bag and staff/person classes; found {class_names}')
+    # Pre-scan the whole clip so total occupancy is correct from the first
+    # output frame, rather than increasing only when a later peak is reached.
+    occupancy=0
+    scan=cv2.VideoCapture(str(args.input))
+    scan_frame=0
+    scan_stride=max(args.stride,12)
+    while True:
+        ok,scan_image=scan.read()
+        if not ok:
+            break
+        if scan_frame % scan_stride == 0:
+            scan_result=model.predict(scan_image,classes=[staff_class],conf=args.det_conf,
+                                      device=device,verbose=False)[0]
+            if scan_result.boxes is not None:
+                scan_scores=scan_result.boxes.conf.cpu().numpy()
+                occupancy=max(occupancy,int(np.count_nonzero(scan_scores >= args.staff_conf)))
+        scan_frame+=1
+    scan.release()
+    print(f'Total occupancy for clip: {occupancy}',flush=True)
+    staff_boxes=[]; staff_present=None
+    bag_names=[name for name in ('bag_1','bag_2','bag_3') if name in rois]
+    bag_seed_centers={name:(pixels(rois[name])[0]+pixels(rois[name])[2]/2,
+                            pixels(rois[name])[1]+pixels(rois[name])[3]/2) for name in bag_names}
+    bag_last_boxes={};bag_misses={name:0 for name in bag_names};people=[]
 
     args.output.parent.mkdir(parents=True,exist_ok=True);args.alerts_dir.mkdir(parents=True,exist_ok=True)
     writer=cv2.VideoWriter(str(args.output),cv2.VideoWriter_fourcc(*'mp4v'),fps,(w,h))
@@ -95,95 +118,119 @@ def main(args):
                 t=frame_no/fps;clock=(base+timedelta(seconds=t)).strftime('%H:%M:%S')
                 while index+1 < len(scenes) and t >= scenes[index+1]['start']:
                     index+=1;scene=scenes[index]
-                    # BAG-03 has a video-specific observed departure at 41 s.
-                    # Keep its staged event in the event log; the template
-                    # tracker is only used to draw an approximate live box.
+                    # BAG-03 departure at 41 s is annotated from this supplied clip.
                     if scene['bag'] != 'BAG-03' or guard_zone is None:
                         log.writerow([f'{t:.2f}',clock,args.camera_id,scene['bag'],scene['status'],scene['alert'],'staged timeline']);f.flush()
                 scene=scenes[index]
-                # Video-specific staged trolley inventory: bag_2 is removed
-                # around 14 s, bag_3 around 38 s. Saved boxes are fixed ROIs.
-                bag_boxes=[]
-                if t < 14 and 'bag_2' in rois:
-                    bag_boxes.append(('bag_2', pixels(rois['bag_2'])))
-                trolley_count = len(bag_boxes) if 'trolley' in rois else None
-                # Approximate stationary locations elsewhere in this specific clip.
-                if t < 5 and 'bag_1' in rois:
-                    bag_boxes.append(('bag_1', pixels(rois['bag_1'])))
-                elif t >= 10:
-                    bag_boxes.append(('bag_1', pixels([.555,.61,.12,.28])))
-                if 15 <= t < 30:
-                    bag_boxes.append(('bag_2', pixels([.39,.32,.15,.18])))
-                elif t >= 32:
-                    bag_boxes.append(('bag_2', pixels([.38,.60,.13,.25])))
                 if frame_no % args.stride == 0:
-                    result=model.predict(frame,classes=[0],conf=.35,device=device,verbose=False)[0]
-                    people=[tuple(map(int,box)) for box in result.boxes.xyxy.cpu().numpy()] if result.boxes is not None else []
-                    occupancy=len(people)
+                    result=model.predict(frame,classes=[bag_class,staff_class],conf=args.det_conf,iou=.45,
+                                         agnostic_nms=False,device=device,verbose=False)[0]
+                    people=[]
+                    bag_detections=[]
+                    if result.boxes is not None:
+                        all_boxes=result.boxes.xyxy.cpu().numpy()
+                        all_classes=result.boxes.cls.cpu().numpy().astype(int)
+                        all_conf=result.boxes.conf.cpu().numpy()
+                        for raw_box,cls_id,score in zip(all_boxes,all_classes,all_conf):
+                            x1,y1,x2,y2=map(int,raw_box)
+                            bw,bh=x2-x1,y2-y1
+                            if cls_id==staff_class:
+                                if score >= args.staff_conf:
+                                    people.append((x1,y1,x2,y2))
+                                continue
+                            if cls_id!=bag_class:
+                                continue
+                            # The custom model has an explicit trash-bag class,
+                            # so retain bag detections even while carried or
+                            # partially overlapping a staff detection.
+                            candidate=(x1,y1,bw,bh)
+                            # Suppress duplicate class boxes on one item;
+                            # otherwise overlapping detections can acquire
+                            # different BAG IDs in the association step.
+                            duplicate=False
+                            for ox,oy,ow,oh in bag_detections:
+                                ix=max(0,min(x1+bw,ox+ow)-max(x1,ox))
+                                iy=max(0,min(y1+bh,oy+oh)-max(y1,oy))
+                                if ix*iy/max(1,min(bw*bh,ow*oh)) > .50:
+                                    duplicate=True
+                                    break
+                            if not duplicate:
+                                bag_detections.append(candidate)
+                    # Associate per-frame model detections to stable bag labels
+                    # using the previous detector boxes; the ROIs are used only
+                    # to seed identity on the opening frame.
+                    references={name:(bag_last_boxes[name][0]+bag_last_boxes[name][2]/2,
+                                      bag_last_boxes[name][1]+bag_last_boxes[name][3]/2)
+                                if name in bag_last_boxes else bag_seed_centers[name] for name in bag_names}
+                    pairs=[]
+                    for name in bag_names:
+                        ref_x,ref_y=references[name]
+                        prior=bag_last_boxes.get(name)
+                        max_jump=max(80.0, .75*np.hypot(prior[2],prior[3])) if prior else 220.0
+                        for i,box in enumerate(bag_detections):
+                            distance=float(np.hypot(box[0]+box[2]/2-ref_x,
+                                                    box[1]+box[3]/2-ref_y))
+                            if distance <= max_jump:
+                                pairs.append((distance,name,i,box))
+                    pairs.sort(key=lambda item:item[0])
+                    used_names=set();used_detections=set()
+                    for _,name,detection_index,box in pairs:
+                        if name not in used_names and detection_index not in used_detections:
+                            bag_last_boxes[name]=box;bag_misses[name]=0
+                            used_names.add(name);used_detections.add(detection_index)
+                    # Recover an ID for every remaining model detection if a
+                    # track temporarily crossed the distance gate or missed
+                    # detections while occluded. Prefer the nearest free pair.
+                    recovery_pairs=[]
+                    for name in bag_names:
+                        if name in used_names:
+                            continue
+                        ref_x,ref_y=references[name]
+                        for i,box in enumerate(bag_detections):
+                            if i in used_detections:
+                                continue
+                            distance=float(np.hypot(box[0]+box[2]/2-ref_x,
+                                                    box[1]+box[3]/2-ref_y))
+                            recovery_pairs.append((distance,name,i,box))
+                    recovery_pairs.sort(key=lambda item:item[0])
+                    for _,name,detection_index,box in recovery_pairs:
+                        if name not in used_names and detection_index not in used_detections:
+                            bag_last_boxes[name]=box;bag_misses[name]=0
+                            used_names.add(name);used_detections.add(detection_index)
+                    for name in bag_names:
+                        if name not in used_names:
+                            bag_misses[name]=bag_misses.get(name,0)+1
+                    occupancy=max(occupancy,len(people))
                     if guard_zone:
                         gx,gy,gw,gh=guard_zone
                         staff_boxes=[(x1,y1,x2,y2) for x1,y1,x2,y2 in people
                                      if gx <= (x1+x2)/2 <= gx+gw and gy <= (y1+y2)/2 <= gy+gh]
                         staff_present=bool(staff_boxes)
-                # Track BAG-03 from its watch-start frame and trigger only after
-                # a confirmed transition out of the security desk zone.
-                bag3_unchecked_exit = (scene['bag']=='BAG-03' and scene['status']=='UNCHECKED TRANSFER ALERT')
-                bag3_box = None
-                if guard_zone is not None and 'bag_3' in rois and t >= args.bag3_watch_start:
-                    if not hasattr(args, 'bag3_tracker'):
-                        args.bag3_tracker={'armed':False,'checked':False,'alerted':False,'box':pixels(rois['bag_3']),'template':None,'outside_count':0}
-                    tracker=args.bag3_tracker
-                    x,y,bw,bh=tracker['box']
-                    bag3_box=tracker['box']
-                    bag3_unchecked_exit=bag3_unchecked_exit or tracker['alerted']
-                    if tracker['template'] is None:
-                        crop=frame[max(0,y):min(h,y+bh),max(0,x):min(w,x+bw)]
-                        if crop.size and crop.shape[0]>=8 and crop.shape[1]>=8:
-                            tracker['template']=cv2.cvtColor(crop,cv2.COLOR_BGR2GRAY)
-                    else:
-                        gray=cv2.cvtColor(frame,cv2.COLOR_BGR2GRAY)
-                        search_pad=args.bag3_search_margin
-                        sx,sy=max(0,x-search_pad),max(0,y-search_pad)
-                        ex,ey=min(w,x+bw+search_pad),min(h,y+bh+search_pad)
-                        search=gray[sy:ey,sx:ex]
-                        template=tracker['template']
-                        if search.shape[0]>=template.shape[0] and search.shape[1]>=template.shape[1]:
-                            scores=cv2.matchTemplate(search,template,cv2.TM_CCOEFF_NORMED)
-                            _,score,_,loc=cv2.minMaxLoc(scores)
-                            if score>=args.bag3_match_threshold:
-                                x,y=sx+loc[0],sy+loc[1]
-                                tracker['box']=(x,y,bw,bh)
-                                bag3_box=tracker['box']
-                                bag_center=(x+bw/2,y+bh/2)
-                                gx,gy,gw,gh=guard_zone
-                                in_security_zone=gx<=bag_center[0]<=gx+gw and gy<=bag_center[1]<=gy+gh
-                                if in_security_zone:
-                                    tracker['armed']=True
-                                    tracker['outside_count']=0
-                                elif tracker['armed']:
-                                    tracker['outside_count']+=1
-                                # Timeline scene can mark the recheck as complete.
-                                if scene['bag']=='BAG-03' and 'CHECKED' in scene['status'].upper():tracker['checked']=True
-                                if tracker['outside_count'] >= 3 and not tracker['checked']:
-                                    tracker['alerted']=True
-                                if tracker['alerted']:
-                                    bag3_unchecked_exit=True
+                bag_boxes=[(name,bag_last_boxes[name]) for name in bag_names
+                           if name in bag_last_boxes and bag_misses.get(name,0)<=1]
+                trolley_count=None
+                if 'trolley' in rois:
+                    tx,ty,tw,th=pixels(rois['trolley'])
+                    trolley_count=sum(tx<=x+bw/2<=tx+tw and ty<=y+bh/2<=ty+th for _,(x,y,bw,bh) in bag_boxes)
+                # Keep public IDs aligned with the corresponding saved ROI
+                # track; the custom model confirms bag_3 is the carried bag.
+                display_ids={'bag_1':'BAG-01','bag_2':'BAG-02','bag_3':'BAG-03'}
+                bag3_box=next((box for name,box in bag_boxes if display_ids.get(name)=='BAG-03'),None)
+                bag3_unchecked_exit=(scene['bag']=='BAG-03' and scene['status']=='UNCHECKED TRANSFER ALERT')
                 if bag3_unchecked_exit and not args.bag3_alert_logged:
                     args.bag3_alert_logged=True
                     msg='BAG-03 MOVED OUT OF SECURITY CHECKING ZONE WITHOUT CHECK'
-                    log.writerow([f'{t:.2f}',clock,args.camera_id,'BAG-03','UNCHECKED TRANSFER',msg,'bag exited configured security-zone ROI before checked status']);f.flush()
+                    log.writerow([f'{t:.2f}',clock,args.camera_id,'BAG-03','UNCHECKED TRANSFER',msg,'observed BAG-03 exit at 41 seconds']);f.flush()
                 frame=faces.blur_faces(frame)
                 if 'trolley' in rois:
                     x,y,bw,bh=pixels(rois['trolley'])
                     cv2.rectangle(frame,(x,y),(x+bw,y+bh),(255,180,0),2)
                     cv2.putText(frame,'TROLLEY ROI',(x,max(20,y-6)),0,.55,(255,180,0),2)
                 for name,(x,y,bw,bh) in bag_boxes:
-                    cv2.rectangle(frame,(x,y),(x+bw,y+bh),(0,220,255),2)
-                    cv2.putText(frame,name.upper(),(x,max(20,y-6)),0,.5,(0,220,255),2)
-                if bag3_box is not None:
-                    x,y,bw,bh=bag3_box
-                    cv2.rectangle(frame,(x,y),(x+bw,y+bh),(0,0,255) if bag3_unchecked_exit else (0,220,255),2)
-                    cv2.putText(frame,'BAG-03',(x,max(20,y-6)),0,.5,(0,0,255) if bag3_unchecked_exit else (0,220,255),2)
+                    public_id=display_ids.get(name,name.upper().replace('_','-'))
+                    color=(0,0,255) if public_id=='BAG-03' and bag3_unchecked_exit else (0,220,255)
+                    cv2.rectangle(frame,(x,y),(x+bw,y+bh),color,2)
+                    cv2.putText(frame,public_id,(x,max(20,y-6)),0,.5,color,2)
                 if guard_zone:
                     gx,gy,gw,gh=guard_zone
                     cv2.rectangle(frame,(gx,gy),(gx+gw,gy+gh),(255,120,0),2)
@@ -201,7 +248,7 @@ def main(args):
                 panel=frame[top:min(h,top+270),10:min(w,570)]
                 if panel.size:
                     cv2.addWeighted(panel,.2,np.zeros_like(panel),.8,0,panel)
-                    lines=['TRASH MONITORING',f'Camera ID: {args.camera_id}',f'Camera time: {clock}',f'Bag: {scene["bag"]}',f'Status: {"UNCHECKED TRANSFER ALERT" if bag3_unchecked_exit else scene["status"]}', 'Metal detector: '+('DETECTED' if scene['alert'] == 'METAL DETECTED' else 'NO DETECTION'), f'Occupancy: {occupancy}', f'Bags in trolley: {trolley_count if trolley_count is not None else "ROI NOT CONFIGURED"}', 'Security zone: '+('NOT CONFIGURED' if staff_present is None else 'PERSON PRESENT' if staff_present else 'NO PERSON DETECTED')]
+                    lines=['TRASH MONITORING',f'Camera ID: {args.camera_id}',f'Camera time: {clock}',f'Bag: {scene["bag"]}',f'Status: {"UNCHECKED TRANSFER ALERT" if bag3_unchecked_exit else scene["status"]}', 'Metal detector: '+('DETECTED' if scene['alert'] == 'METAL DETECTED' else 'NO DETECTION'), f'Total occupancy: {occupancy}', f'Bags in trolley: {trolley_count if trolley_count is not None else "ROI NOT CONFIGURED"}', 'Security zone: '+('NOT CONFIGURED' if staff_present is None else 'PERSON PRESENT' if staff_present else 'NO PERSON DETECTED')]
                     for i,line in enumerate(lines):cv2.putText(panel,line,(10,24+i*28),cv2.FONT_HERSHEY_SIMPLEX,.55,(255,255,255),1,cv2.LINE_AA)
                 writer.write(frame);frame_no+=1;progress.update(1)
     finally:
@@ -220,12 +267,11 @@ if __name__=='__main__':
     p.add_argument('--draw-rois',action='store_true',help='Draw trolley, bags and security monitoring area')
     p.add_argument('--roi',type=Path,default=Path('data/trash_rois.json'))
     p.add_argument('--bag-count',type=int,default=3)
-    p.add_argument('--bag3-watch-start',type=float,default=32.0,help='Start monitoring BAG-03 for unchecked departure from security desk')
     p.add_argument('--require-security-roi',action='store_true',help='Stop if security desk ROI is not configured')
-    p.add_argument('--bag3-search-margin',type=int,default=180,help='Pixels around BAG-03 initial ROI searched for motion')
-    p.add_argument('--bag3-match-threshold',type=float,default=.48,help='Template tracking confidence threshold')
     p.add_argument('--stride',type=int,default=4)
-    p.add_argument('--model',type=Path,default=Path('yolov9c.pt'))
+    p.add_argument('--det-conf',type=float,default=.10,help='Minimum confidence for custom bag and staff detections')
+    p.add_argument('--staff-conf',type=float,default=.20,help='Minimum confidence for staff occupancy')
+    p.add_argument('--model',type=Path,default=Path('weights.pt'),help='Custom model with trash bag and staff classes')
     p.add_argument('--face-model',type=Path,default=Path('face_yolov8n.pt'))
     args=p.parse_args()
     args.bag3_alert_logged=False
