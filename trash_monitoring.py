@@ -77,6 +77,8 @@ def main(args):
     class_names={int(k):str(v).lower() for k,v in model.names.items()}
     bag_class=next((k for k,v in class_names.items() if 'bag' in v),None)
     staff_class=next((k for k,v in class_names.items() if 'staff' in v or 'person' in v),None)
+    metal_class=next((k for k,v in class_names.items() if 'metal detector' in v),None)
+    indicator_class=next((k for k,v in class_names.items() if 'indicator' in v),None)
     if bag_class is None or staff_class is None:
         raise SystemExit(f'{args.model} must contain bag and staff/person classes; found {class_names}')
     # Pre-scan the whole clip so total occupancy is correct from the first
@@ -98,7 +100,8 @@ def main(args):
         scan_frame+=1
     scan.release()
     print(f'Total occupancy for clip: {occupancy}',flush=True)
-    staff_boxes=[]; staff_present=None
+    staff_boxes=[]; staff_present=None;metal_detector_boxes=[];indicator_boxes=[]
+    metal_alert_latched=False;indicator_active=False
     bag_names=[name for name in ('bag_1','bag_2','bag_3') if name in rois]
     bag_seed_centers={name:(pixels(rois[name])[0]+pixels(rois[name])[2]/2,
                             pixels(rois[name])[1]+pixels(rois[name])[3]/2) for name in bag_names}
@@ -119,13 +122,18 @@ def main(args):
                 while index+1 < len(scenes) and t >= scenes[index+1]['start']:
                     index+=1;scene=scenes[index]
                     # BAG-03 departure at 41 s is annotated from this supplied clip.
-                    if scene['bag'] != 'BAG-03' or guard_zone is None:
+                    if scene['alert'] != 'METAL DETECTED' and (scene['bag'] != 'BAG-03' or guard_zone is None):
                         log.writerow([f'{t:.2f}',clock,args.camera_id,scene['bag'],scene['status'],scene['alert'],'staged timeline']);f.flush()
+                    if scene['status']=='RECHECKED - METAL ALERT CLEARED':
+                        metal_alert_latched=False
                 scene=scenes[index]
                 if frame_no % args.stride == 0:
-                    result=model.predict(frame,classes=[bag_class,staff_class],conf=args.det_conf,iou=.45,
+                    class_filter=[bag_class,staff_class]
+                    if metal_class is not None: class_filter.append(metal_class)
+                    if indicator_class is not None: class_filter.append(indicator_class)
+                    result=model.predict(frame,classes=class_filter,conf=args.det_conf,iou=.45,
                                          agnostic_nms=False,device=device,verbose=False)[0]
-                    people=[]
+                    people=[];metal_detector_boxes=[];indicator_boxes=[]
                     bag_detections=[]
                     if result.boxes is not None:
                         all_boxes=result.boxes.xyxy.cpu().numpy()
@@ -137,6 +145,26 @@ def main(args):
                             if cls_id==staff_class:
                                 if score >= args.staff_conf:
                                     people.append((x1,y1,x2,y2))
+                                continue
+                            if cls_id==metal_class:
+                                metal_detector_boxes.append((x1,y1,bw,bh))
+                                # The model's indicator class may not return a
+                                # box on every frame, so inspect the LED area
+                                # within its metal-detector box for saturated red.
+                                rx1=x1+int(.20*bw);rx2=x1+int(.58*bw)
+                                ry1=y1+int(.25*bh);ry2=y1+int(.85*bh)
+                                led=frame[max(0,ry1):min(h,ry2),max(0,rx1):min(w,rx2)]
+                                if led.size:
+                                    hsv=cv2.cvtColor(led,cv2.COLOR_BGR2HSV)
+                                    # Require a bright saturated red LED, not
+                                    # darker red details on nearby clothing.
+                                    red=(cv2.inRange(hsv,(0,80,180),(10,255,255)) |
+                                         cv2.inRange(hsv,(170,80,180),(180,255,255)))
+                                    if cv2.countNonZero(red)>=20:
+                                        indicator_boxes.append((rx1,ry1,rx2-rx1,ry2-ry1))
+                                continue
+                            if cls_id==indicator_class:
+                                indicator_boxes.append((x1,y1,bw,bh))
                                 continue
                             if cls_id!=bag_class:
                                 continue
@@ -201,6 +229,12 @@ def main(args):
                         if name not in used_names:
                             bag_misses[name]=bag_misses.get(name,0)+1
                     occupancy=max(occupancy,len(people))
+                    indicator_active=bool(indicator_boxes)
+                    if indicator_active and not metal_alert_latched:
+                        metal_alert_latched=True
+                        log.writerow([f'{t:.2f}',clock,args.camera_id,scene['bag'],
+                                      'METAL INDICATOR RED','METAL DETECTED: RED INDICATOR',
+                                      'updated model indicator detection']);f.flush()
                     if guard_zone:
                         gx,gy,gw,gh=guard_zone
                         staff_boxes=[(x1,y1,x2,y2) for x1,y1,x2,y2 in people
@@ -231,6 +265,12 @@ def main(args):
                     color=(0,0,255) if public_id=='BAG-03' and bag3_unchecked_exit else (0,220,255)
                     cv2.rectangle(frame,(x,y),(x+bw,y+bh),color,2)
                     cv2.putText(frame,public_id,(x,max(20,y-6)),0,.5,color,2)
+                for x,y,bw,bh in metal_detector_boxes:
+                    cv2.rectangle(frame,(x,y),(x+bw,y+bh),(255,180,0),2)
+                    cv2.putText(frame,'METAL DETECTOR',(x,max(20,y-6)),0,.45,(255,180,0),2)
+                for x,y,bw,bh in indicator_boxes:
+                    cv2.rectangle(frame,(x,y),(x+bw,y+bh),(0,0,255),2)
+                    cv2.putText(frame,'RED INDICATOR',(x,max(20,y-6)),0,.45,(0,0,255),2)
                 if guard_zone:
                     gx,gy,gw,gh=guard_zone
                     cv2.rectangle(frame,(gx,gy),(gx+gw,gy+gh),(255,120,0),2)
@@ -240,7 +280,8 @@ def main(args):
                     cv2.putText(frame,'STAFF IN ZONE',(x1,max(20,y1-6)),0,.5,(0,220,0),2)
 
                 alert_text = ('BAG-03 MOVED OUT OF SECURITY CHECKING ZONE WITHOUT CHECK'
-                              if bag3_unchecked_exit else scene['alert'])
+                              if bag3_unchecked_exit else
+                              'METAL DETECTED: RED INDICATOR' if metal_alert_latched else '')
                 if alert_text:
                     cv2.rectangle(frame,(0,0),(w,50),(0,0,190),-1)
                     cv2.putText(frame,'ALERT: '+alert_text,(12,34),cv2.FONT_HERSHEY_SIMPLEX,.8,(255,255,255),2,cv2.LINE_AA)
@@ -248,7 +289,7 @@ def main(args):
                 panel=frame[top:min(h,top+270),10:min(w,570)]
                 if panel.size:
                     cv2.addWeighted(panel,.2,np.zeros_like(panel),.8,0,panel)
-                    lines=['TRASH MONITORING',f'Camera ID: {args.camera_id}',f'Camera time: {clock}',f'Bag: {scene["bag"]}',f'Status: {"UNCHECKED TRANSFER ALERT" if bag3_unchecked_exit else scene["status"]}', 'Metal detector: '+('DETECTED' if scene['alert'] == 'METAL DETECTED' else 'NO DETECTION'), f'Total occupancy: {occupancy}', f'Bags in trolley: {trolley_count if trolley_count is not None else "ROI NOT CONFIGURED"}', 'Security zone: '+('NOT CONFIGURED' if staff_present is None else 'PERSON PRESENT' if staff_present else 'NO PERSON DETECTED')]
+                    lines=['TRASH MONITORING',f'Camera ID: {args.camera_id}',f'Camera time: {clock}',f'Bag: {scene["bag"]}',f'Status: {"UNCHECKED TRANSFER ALERT" if bag3_unchecked_exit else scene["status"]}', 'Metal detector: '+('RED INDICATOR ACTIVE' if metal_alert_latched else 'NO RED INDICATOR'), f'Total occupancy: {occupancy}', f'Bags in trolley: {trolley_count if trolley_count is not None else "ROI NOT CONFIGURED"}', 'Security zone: '+('NOT CONFIGURED' if staff_present is None else 'PERSON PRESENT' if staff_present else 'NO PERSON DETECTED')]
                     for i,line in enumerate(lines):cv2.putText(panel,line,(10,24+i*28),cv2.FONT_HERSHEY_SIMPLEX,.55,(255,255,255),1,cv2.LINE_AA)
                 writer.write(frame);frame_no+=1;progress.update(1)
     finally:
@@ -271,7 +312,7 @@ if __name__=='__main__':
     p.add_argument('--stride',type=int,default=4)
     p.add_argument('--det-conf',type=float,default=.10,help='Minimum confidence for custom bag and staff detections')
     p.add_argument('--staff-conf',type=float,default=.20,help='Minimum confidence for staff occupancy')
-    p.add_argument('--model',type=Path,default=Path('weights.pt'),help='Custom model with trash bag and staff classes')
+    p.add_argument('--model',type=Path,default=Path('weights (1).pt'),help='Updated model with bag, staff, metal detector and indicator classes')
     p.add_argument('--face-model',type=Path,default=Path('face_yolov8n.pt'))
     args=p.parse_args()
     args.bag3_alert_logged=False
